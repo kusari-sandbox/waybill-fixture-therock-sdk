@@ -172,9 +172,12 @@ jobs:
           set -euo pipefail
           (cd wb && cargo build --release -p waybill)
           echo "waybill $(git -C wb rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY" out/refs.txt
+          # Spec 1683: scratch on the same disk as the extracted-directory
+          # baseline below, so the two scans differ in one variable.
+          mkdir -p "$WORK/tmp"
           for i in 1 2 3; do
             s=$(date +%s.%N)
-            HOME="$RUNNER_TEMP/home" wb/target/release/waybill --offline sbom scan \
+            TMPDIR="$WORK/tmp" HOME="$RUNNER_TEMP/home" wb/target/release/waybill --offline sbom scan \
               --path "$WORK/tree" --no-deep-hash --format cyclonedx-json \
               --output "cyclonedx-json=out/${{ matrix.target }}.cdx.json"
             echo "scan run $i: $(echo "$(date +%s.%N) - $s" | bc) s" | tee -a "$GITHUB_STEP_SUMMARY" out/times.txt
@@ -194,6 +197,12 @@ jobs:
           ' "out/containers-${{ matrix.target }}.json")
           if [[ -z "$largest" ]]; then echo "no top-level tar"; exit 0; fi
           echo "## Extracted-directory scan (SC-002, SC-005)" >> "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3; do
+            s=$(date +%s.%N)
+            sha256sum "$WORK/tree/$largest" > /dev/null
+            e=$(date +%s.%N)
+            echo "hash run $i: $(echo "$e - $s" | bc) s" | tee -a "$GITHUB_STEP_SUMMARY" out/hash-times.txt
+          done
           for i in 1 2 3; do
             rm -rf "$WORK/extracted" && mkdir -p "$WORK/extracted"
             s=$(date +%s.%N)
