@@ -24,9 +24,11 @@ modelled. Regular files only (symlinks are spec 1681's concern).
 (c) Host ELF files (not EM_AMDGPU or EM_CUDA) with a `.hip_fatbin` or
     `__CLANG_OFFLOAD_BUNDLE__*` section: the section, its size, and the
     bundle it holds (entries, or compressed header).
-(d) Every LLVM bitcode file's target triple as `llvm-dis` prints it (ground
-    truth; `null` when no `llvm-dis` is on the runner), and every ELF's
-    EI_ABIVERSION.
+(d) Every LLVM bitcode file's target triple as `llvm-bcanalyzer -dump` prints
+    its MODULE_CODE_TRIPLE record (ground truth; the bitstream container does
+    not depend on the LLVM version that wrote the IR, where `llvm-dis` does),
+    and as `llvm-dis` prints it; `null` when the tool is not on the runner.
+    Every ELF's EI_ABIVERSION.
 (e) Every `CTestTestfile.cmake`: the device-code paths, or their directories,
     that it names.
 Plus counts by kind, by extension and by directory (first two path segments).
@@ -114,6 +116,27 @@ def llvm_dis():
     return found[-1] if found else None
 
 
+def bcanalyzer():
+    found = sorted(glob.glob("/usr/lib/llvm-*/bin/llvm-bcanalyzer"))
+    return found[-1] if found else None
+
+
+def bcanalyzer_triple(tool, path):
+    """The first `<TRIPLE .../> record string = '...'` line of the dump."""
+    if not tool:
+        return None
+    proc = subprocess.Popen([tool, "-dump", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace")
+    found = ""
+    for line in proc.stdout:
+        if "<TRIPLE" in line:
+            m = re.search(r"record string = '([^']*)'", line)
+            found = m.group(1) if m else "<no string>"
+            break
+    proc.kill()
+    proc.wait()
+    return found
+
+
 def bitcode_triple(tool, path):
     if not tool:
         return None
@@ -125,6 +148,7 @@ def bitcode_triple(tool, path):
 def main():
     root, out_path = os.path.realpath(sys.argv[1]), sys.argv[2]
     tool = llvm_dis()
+    bca = bcanalyzer()
     ctest_files = []
     files, by_kind, by_ext, by_dir = {}, collections.Counter(), collections.Counter(), collections.Counter()
     mach_to_target = collections.defaultdict(collections.Counter)
@@ -180,6 +204,7 @@ def main():
                 data = open(p, "rb").read(1 << 20)
                 rec["targets"] = sorted({m.decode() for m in TARGET_RE.findall(data)})
                 rec["llvm_dis_triple"] = bitcode_triple(tool, p)
+                rec["bcanalyzer_triple"] = bcanalyzer_triple(bca, p)
                 rec["triples_seen"] = sorted({m.decode() for m in re.findall(rb"(amdgcn-amd-amdhsa|nvptx64-nvidia-cuda|x86_64-[a-z-]+linux-gnu)", data)})
             if interesting:
                 files[rel] = rec
@@ -194,7 +219,7 @@ def main():
         ctest_refs[rel] = hits
     json.dump(
         {"files": files, "mach_to_target": {str(k): dict(v) for k, v in mach_to_target.items()},
-         "llvm_dis": tool, "ctest_refs": ctest_refs},
+         "llvm_dis": tool, "llvm_bcanalyzer": bca, "ctest_refs": ctest_refs},
         open(out_path, "w"), indent=1, sort_keys=True,
     )
     dev = [r for r in files.values() if r.get("device")]
@@ -207,6 +232,8 @@ def main():
     print(f"- host ELF with embedded device code: {len(emb)}, total section bytes {sum(e['size'] for r in emb for e in r['embedded'])}")
     bct = collections.Counter(r.get("llvm_dis_triple") for r in files.values() if r["kind"].startswith("bitcode"))
     print(f"- llvm-dis: {tool}; bitcode triples: {dict(bct)}")
+    bca_t = collections.Counter(r.get("bcanalyzer_triple") for r in files.values() if r["kind"].startswith("bitcode"))
+    print(f"- llvm-bcanalyzer: {bca}; bitcode triples: {dict(bca_t)}")
     print(f"- ELF EI_ABIVERSION of device ELF: {dict(collections.Counter(r['abi_version'] for r in dev))}")
     print(f"- CTestTestfile.cmake files: {len(ctest_files)}; naming device code: {sum(1 for v in ctest_refs.values() if v)} ({sum(len(v) for v in ctest_refs.values())} paths)")
     print(f"- top directories: {by_dir.most_common(20)}")
