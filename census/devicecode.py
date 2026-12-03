@@ -130,7 +130,11 @@ def bcanalyzer_triple(tool, path):
     for line in proc.stdout:
         if "<TRIPLE" in line:
             m = re.search(r"record string = '([^']*)'", line)
-            found = m.group(1) if m else "<no string>"
+            if m:
+                found = m.group(1)
+            else:
+                ops = [int(x) for x in re.findall(r"\bop\d+=(-?\d+)", line)]
+                found = "".join(chr(o) for o in ops if 0 < o < 128) if ops else "<no ops: " + line.strip()[:120] + ">"
             break
     proc.kill()
     proc.wait()
