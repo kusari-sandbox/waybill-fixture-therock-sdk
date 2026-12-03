@@ -5,6 +5,8 @@ name: census-containers
 #   a. census by magic (census/containers.py), streamed, nothing extracted;
 #   b. what waybill emits today for each archive (census/containers_join.py);
 #   d. wall time, peak RSS and disk to extract the largest top-level archive.
+# Spec 1683 after the change: the same archive extracted and scanned as a
+# directory (SC-005 baseline) and compared with the scan that opens it (SC-002).
 # The SDK and the wheel are downloaded here, in CI, and nowhere else.
 
 on:
@@ -180,6 +182,32 @@ jobs:
           echo "## Join (FR-001b)" >> "$GITHUB_STEP_SUMMARY"
           python3 -I -B fixture/census/containers_join.py "out/containers-${{ matrix.target }}.json" \
             "out/${{ matrix.target }}.cdx.json" | tee -a "$GITHUB_STEP_SUMMARY" out/join.md
+
+      - name: Scan the extracted archive as a directory (spec 1683 SC-002, SC-005)
+        run: |
+          set -euo pipefail
+          largest=$(python3 -I -B -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          top = [r for r in d["records"] if r["depth"] == 1 and r["format"] == "tar"]
+          print(max(top, key=lambda r: r["uncompressed_bytes"])["path"] if top else "")
+          ' "out/containers-${{ matrix.target }}.json")
+          if [[ -z "$largest" ]]; then echo "no top-level tar"; exit 0; fi
+          echo "## Extracted-directory scan (SC-002, SC-005)" >> "$GITHUB_STEP_SUMMARY"
+          for i in 1 2 3; do
+            rm -rf "$WORK/extracted" && mkdir -p "$WORK/extracted"
+            s=$(date +%s.%N)
+            tar -xf "$WORK/tree/$largest" -C "$WORK/extracted"
+            e=$(date +%s.%N)
+            HOME="$RUNNER_TEMP/home" wb/target/release/waybill --offline sbom scan \
+              --path "$WORK/extracted" --no-deep-hash --format cyclonedx-json \
+              --output "cyclonedx-json=out/${{ matrix.target }}.extracted.cdx.json"
+            f=$(date +%s.%N)
+            echo "run $i: extract $(echo "$e - $s" | bc) s, scan $(echo "$f - $e" | bc) s" | tee -a "$GITHUB_STEP_SUMMARY" out/extracted-times.txt
+          done
+          rm -rf "$WORK/extracted"
+          python3 -I -B fixture/census/containers_compare.py "out/${{ matrix.target }}.cdx.json" \
+            "out/${{ matrix.target }}.extracted.cdx.json" "$largest" | tee -a "$GITHUB_STEP_SUMMARY" out/compare.md
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
