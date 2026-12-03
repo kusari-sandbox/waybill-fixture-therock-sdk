@@ -1,0 +1,188 @@
+name: census-containers
+
+# Archives and compressed files inside the pinned SDK tree and inside the ROCm
+# devel wheel (waybill spec 1683, #1530), FR-001:
+#   a. census by magic (census/containers.py), streamed, nothing extracted;
+#   b. what waybill emits today for each archive (census/containers_join.py);
+#   d. wall time, peak RSS and disk to extract the largest top-level archive.
+# The SDK and the wheel are downloaded here, in CI, and nowhere else.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "waybill ref to scan with"
+        type: string
+        default: "main"
+      tarball:
+        type: string
+        default: therock-dist-linux-gfx1150-7.14.0a20260612.tar.gz
+      version_id:
+        type: string
+        default: nC_zQeaccuo2uqpYvvLJV2rismYLhW5t
+      expected_size:
+        type: string
+        default: "3317540625"
+      devel_package:
+        description: "devel wheel's project name on the stable index"
+        type: string
+        default: "rocm-sdk-devel"
+      devel_version:
+        description: "its version (empty: newest)"
+        type: string
+        default: "10.1.0"
+      devel_sha256:
+        description: "expected SHA-256 of the devel wheel (empty: record only)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  ROCM_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+
+jobs:
+  census:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [sdk, wheel]
+    steps:
+      - name: Validate inputs
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+          DEVEL_PACKAGE: ${{ inputs.devel_package }}
+          DEVEL_VERSION: ${{ inputs.devel_version }}
+          DEVEL_SHA256: ${{ inputs.devel_sha256 }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$TARBALL" =~ ^therock-dist-linux-[A-Za-z0-9._-]+\.tar\.gz$ ]] || { echo "bad tarball name"; exit 1; }
+          [[ "$VERSION_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad version id"; exit 1; }
+          [[ "$EXPECTED_SIZE" =~ ^[0-9]+$ ]] || { echo "bad size"; exit 1; }
+          [[ "$DEVEL_PACKAGE" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad package"; exit 1; }
+          [[ -z "$DEVEL_VERSION" || "$DEVEL_VERSION" =~ ^[A-Za-z0-9.+-]+$ ]] || { echo "bad version"; exit 1; }
+          [[ -z "$DEVEL_SHA256" || "$DEVEL_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "bad sha256"; exit 1; }
+          [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad ref"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Choose a work directory
+        run: |
+          set -euo pipefail
+          avail_mnt=$(df --output=avail -B1G /mnt 2>/dev/null | tail -n 1 | tr -d ' ' || echo 0)
+          if [ "${avail_mnt:-0}" -ge 25 ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$(id -u):$(id -g)" /mnt/work
+            echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          else
+            echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          fi
+          sudo apt-get install -y --no-install-recommends zstd lz4 lzip >/dev/null
+          df -h /mnt "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p out
+
+      - name: Fetch the SDK
+        if: matrix.target == 'sdk'
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/tree"
+          url="https://rocm.nightlies.amd.com/tarball/${TARBALL}?versionId=${VERSION_ID}"
+          curl -fsSL --retry 3 --retry-delay 10 -o "$WORK/sdk.tar.gz" "$url"
+          size=$(stat -c %s "$WORK/sdk.tar.gz")
+          [ "$size" = "$EXPECTED_SIZE" ] || { echo "size $size != expected $EXPECTED_SIZE"; exit 1; }
+          echo "| \`$TARBALL\` | \`$(sha256sum "$WORK/sdk.tar.gz" | cut -d' ' -f1)\` | $size |" | tee out/inputs.md
+          tar -xzf "$WORK/sdk.tar.gz" -C "$WORK/tree"
+          rm -f "$WORK/sdk.tar.gz"
+
+      - name: Fetch the devel wheel
+        if: matrix.target == 'wheel'
+        env:
+          DEVEL_PACKAGE: ${{ inputs.devel_package }}
+          DEVEL_VERSION: ${{ inputs.devel_version }}
+          DEVEL_SHA256: ${{ inputs.devel_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/dl" "$WORK/tree"
+          spec="${DEVEL_PACKAGE}${DEVEL_VERSION:+==$DEVEL_VERSION}"
+          python3 -m pip download --no-deps --only-binary :all: --dest "$WORK/dl" \
+            --index-url "$ROCM_INDEX" --platform linux_x86_64 --python-version 3.12 "$spec"
+          w=$(ls "$WORK"/dl/*.whl)
+          sum=$(sha256sum "$w" | cut -d' ' -f1)
+          if [[ -n "$DEVEL_SHA256" ]]; then [[ "$sum" == "$DEVEL_SHA256" ]] || { echo "sha mismatch: $sum"; exit 1; }; fi
+          echo "| \`$(basename "$w")\` | \`$sum\` | $(stat -c %s "$w") |" | tee out/inputs.md
+          python3 -I -B -m zipfile -e "$w" "$WORK/tree"
+          rm -f "$w"
+
+      - name: Census (FR-001a)
+        run: |
+          set -euo pipefail
+          { echo "## Inputs"; echo; echo '| input | sha256 | bytes |'; echo '|---|---|---|'; cat out/inputs.md; echo; } >> "$GITHUB_STEP_SUMMARY"
+          echo "## Census (${{ matrix.target }}, $(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -B fixture/census/containers.py "$WORK/tree" "out/containers-${{ matrix.target }}.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum fixture/census/containers.py "out/containers-${{ matrix.target }}.json" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Extract the largest top-level archive (FR-001d)
+        run: |
+          set -euo pipefail
+          largest=$(python3 -I -B -c '
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          top = [r for r in d["records"] if r["depth"] == 1 and r["format"] == "tar"]
+          print(max(top, key=lambda r: r["uncompressed_bytes"])["path"] if top else "")
+          ' "out/containers-${{ matrix.target }}.json")
+          echo "## Extraction (FR-001d)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z "$largest" ]]; then echo "no top-level tar" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          for i in 1 2 3; do
+            rm -rf "$WORK/scratch" && mkdir -p "$WORK/scratch"
+            sync
+            /usr/bin/time -v tar -xf "$WORK/tree/$largest" -C "$WORK/scratch" 2> "out/extract-$i.txt"
+            files=$(find "$WORK/scratch" -type f | wc -l)
+            bytes=$(du -sb "$WORK/scratch" | cut -f1)
+            wall=$(grep 'Elapsed (wall clock)' "out/extract-$i.txt" | awk '{print $NF}')
+            rss=$(grep 'Maximum resident' "out/extract-$i.txt" | awk '{print $NF}')
+            echo "| \`$largest\` | run $i | wall $wall | max RSS ${rss} KiB | $files files | $bytes bytes |" \
+              | tee -a "$GITHUB_STEP_SUMMARY" out/extract.md
+          done
+          rm -rf "$WORK/scratch"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: kusari-oss/waybill
+          ref: ${{ inputs.base_ref }}
+          path: wb
+
+      - name: Scan with waybill (FR-001b)
+        run: |
+          set -euo pipefail
+          (cd wb && cargo build --release -p waybill)
+          echo "waybill $(git -C wb rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY" out/refs.txt
+          for i in 1 2 3; do
+            s=$(date +%s.%N)
+            HOME="$RUNNER_TEMP/home" wb/target/release/waybill --offline sbom scan \
+              --path "$WORK/tree" --no-deep-hash --format cyclonedx-json \
+              --output "cyclonedx-json=out/${{ matrix.target }}.cdx.json"
+            echo "scan run $i: $(echo "$(date +%s.%N) - $s" | bc) s" | tee -a "$GITHUB_STEP_SUMMARY" out/times.txt
+          done
+          echo "## Join (FR-001b)" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -B fixture/census/containers_join.py "out/containers-${{ matrix.target }}.json" \
+            "out/${{ matrix.target }}.cdx.json" | tee -a "$GITHUB_STEP_SUMMARY" out/join.md
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-containers-${{ matrix.target }}
+          path: out/
