@@ -103,6 +103,31 @@ def hash_rule(header_hash, md5):
     return [name for name, v in rules.items() if v == header_hash] or ["none"]
 
 
+def zstd_frame(payload):
+    """Window size and declared content size from a zstd frame header."""
+    if payload[:4] != b"\x28\xb5\x2f\xfd" or len(payload) < 6:
+        return {"frame": "not-zstd"}
+    fhd = payload[4]
+    fcs_flag, single = fhd >> 6, (fhd >> 5) & 1
+    dict_flag = fhd & 3
+    pos = 5
+    window = None
+    if not single:
+        wd = payload[pos]
+        pos += 1
+        log = 10 + (wd >> 3)
+        base = 1 << log
+        window = base + (base // 8) * (wd & 7)
+    pos += [0, 1, 2, 4][dict_flag]
+    size = {0: 1 if single else 0, 1: 2, 2: 4, 3: 8}[fcs_flag]
+    fcs = None
+    if size:
+        fcs = int.from_bytes(payload[pos : pos + size], "little") + (256 if size == 2 else 0)
+    if single:
+        window = fcs
+    return {"frame": "zstd", "single_segment": bool(single), "window": window, "content_size": fcs}
+
+
 def decode(payload, method):
     """Stream-decode `payload`; return (head bytes, decoded size, md5, seconds, error)."""
     t0 = time.monotonic()
@@ -165,6 +190,7 @@ def compressed_record(where, path, section, index, data):
         return rec, None
     total = h.get("total_size")
     payload = data[h["header_len"] : total if total else len(data)]
+    frame = zstd_frame(payload) if h["method"] == 1 else {}
     head, size, md5, seconds, err = decode(payload, h["method"])
     decoded = parse_bundle(head) if not err else None
     rec.update(
@@ -179,6 +205,7 @@ def compressed_record(where, path, section, index, data):
         seconds=seconds,
         peak_child_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
         error=err,
+        frame=frame,
         decoded_is_bundle=decoded is not None,
         decoded_truncated=decoded["truncated"] if decoded else None,
         entries=decoded["entries"] if decoded else None,
@@ -273,6 +300,11 @@ def main():
         "max_decode_seconds": max((r.get("seconds") or 0 for r in records), default=0),
         "total_decode_seconds": round(sum(r.get("seconds") or 0 for r in records), 3),
         "peak_child_rss_kib": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,
+        "max_window": max(((r.get("frame") or {}).get("window") or 0 for r in records), default=0),
+        "windows_over_128mib": sum(1 for r in records if ((r.get("frame") or {}).get("window") or 0) > (128 << 20)),
+        "single_segment": sum(1 for r in records if (r.get("frame") or {}).get("single_segment")),
+        "content_size_absent": sum(1 for r in records if (r.get("frame") or {}).get("frame") == "zstd" and (r.get("frame") or {}).get("content_size") is None),
+        "content_size_mismatch": sum(1 for r in records if (r.get("frame") or {}).get("content_size") not in (None, r.get("declared_uncompressed"))),
     }
     for r in records:
         k = "v%s/m%s" % (r.get("version"), r.get("method"))
