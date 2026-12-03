@@ -72,6 +72,8 @@ jobs:
 
       - name: Census
         run: |
+          ls /usr/lib/llvm-*/bin/llvm-dis 2>/dev/null || sudo apt-get install -y --no-install-recommends llvm
+          ls /usr/lib/llvm-*/bin/llvm-dis | tee -a "$GITHUB_STEP_SUMMARY"
           set -euo pipefail
           mkdir -p out
           python3 -I -B fixture/census/devicecode.py "$WORK/sdk" out/devicecode.json | tee -a "$GITHUB_STEP_SUMMARY"

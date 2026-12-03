@@ -24,9 +24,15 @@ modelled. Regular files only (symlinks are spec 1681's concern).
 (c) Host ELF files (not EM_AMDGPU or EM_CUDA) with a `.hip_fatbin` or
     `__CLANG_OFFLOAD_BUNDLE__*` section: the section, its size, and the
     bundle it holds (entries, or compressed header).
+(d) Every LLVM bitcode file's target triple as `llvm-dis` prints it (ground
+    truth; `null` when no `llvm-dis` is on the runner), and every ELF's
+    EI_ABIVERSION.
+(e) Every `CTestTestfile.cmake`: the device-code paths, or their directories,
+    that it names.
 Plus counts by kind, by extension and by directory (first two path segments).
 """
 import collections
+import glob
 import json
 import os
 import re
@@ -103,8 +109,23 @@ def sections(path):
     return found
 
 
+def llvm_dis():
+    found = sorted(glob.glob("/usr/lib/llvm-*/bin/llvm-dis")) or [p for p in ("/usr/bin/llvm-dis",) if os.path.exists(p)]
+    return found[-1] if found else None
+
+
+def bitcode_triple(tool, path):
+    if not tool:
+        return None
+    r = subprocess.run([tool, "-o", "-", path], capture_output=True, text=True)
+    m = re.search(r'^target triple = "([^"]*)"', r.stdout, re.M)
+    return m.group(1) if m else ("<llvm-dis failed>" if r.returncode else "")
+
+
 def main():
     root, out_path = os.path.realpath(sys.argv[1]), sys.argv[2]
+    tool = llvm_dis()
+    ctest_files = []
     files, by_kind, by_ext, by_dir = {}, collections.Counter(), collections.Counter(), collections.Counter()
     mach_to_target = collections.defaultdict(collections.Counter)
     for dirpath, _dirs, names in os.walk(root, followlinks=False):
@@ -113,6 +134,8 @@ def main():
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
             rel = os.path.relpath(p, root)
+            if name == "CTestTestfile.cmake":
+                ctest_files.append(rel)
             try:
                 with open(p, "rb") as f:
                     head = f.read(64)
@@ -127,7 +150,7 @@ def main():
                 hdr = elf_header(head)
                 if hdr:
                     e_type, e_machine, e_flags = hdr
-                    rec.update({"e_type": e_type, "e_machine": e_machine, "e_flags": e_flags})
+                    rec.update({"e_type": e_type, "e_machine": e_machine, "e_flags": e_flags, "abi_version": head[8]})
                     if e_machine in (EM_AMDGPU, EM_CUDA):
                         data = open(p, "rb").read()
                         if e_machine == EM_AMDGPU:
@@ -156,14 +179,22 @@ def main():
             elif kind in ("bitcode", "bitcode-wrapper"):
                 data = open(p, "rb").read(1 << 20)
                 rec["targets"] = sorted({m.decode() for m in TARGET_RE.findall(data)})
+                rec["llvm_dis_triple"] = bitcode_triple(tool, p)
                 rec["triples_seen"] = sorted({m.decode() for m in re.findall(rb"(amdgcn-amd-amdhsa|nvptx64-nvidia-cuda|x86_64-[a-z-]+linux-gnu)", data)})
             if interesting:
                 files[rel] = rec
                 by_kind[kind] += 1
                 by_ext[(ext, kind)] += 1
                 by_dir[(directory, kind)] += 1
+    device_paths = [k for k, r in files.items() if r.get("device") or r["kind"] != "elf" and r["kind"] != "other"]
+    ctest_refs = {}
+    for rel in ctest_files:
+        text = open(os.path.join(root, rel), errors="replace").read()
+        hits = sorted({p for p in device_paths if p in text or ("/" in os.path.dirname(p) and os.path.dirname(p) in text)})
+        ctest_refs[rel] = hits
     json.dump(
-        {"files": files, "mach_to_target": {str(k): dict(v) for k, v in mach_to_target.items()}},
+        {"files": files, "mach_to_target": {str(k): dict(v) for k, v in mach_to_target.items()},
+         "llvm_dis": tool, "ctest_refs": ctest_refs},
         open(out_path, "w"), indent=1, sort_keys=True,
     )
     dev = [r for r in files.values() if r.get("device")]
@@ -174,6 +205,10 @@ def main():
     print(f"- extension x kind: {dict(sorted((f'{e} {k}', n) for (e, k), n in by_ext.items()))}")
     print(f"- MACH -> target (from the files): {dict(sorted((hex(int(k)), v) for k, v in json.load(open(out_path))['mach_to_target'].items()))}")
     print(f"- host ELF with embedded device code: {len(emb)}, total section bytes {sum(e['size'] for r in emb for e in r['embedded'])}")
+    bct = collections.Counter(r.get("llvm_dis_triple") for r in files.values() if r["kind"].startswith("bitcode"))
+    print(f"- llvm-dis: {tool}; bitcode triples: {dict(bct)}")
+    print(f"- ELF EI_ABIVERSION of device ELF: {dict(collections.Counter(r['abi_version'] for r in dev))}")
+    print(f"- CTestTestfile.cmake files: {len(ctest_files)}; naming device code: {sum(1 for v in ctest_refs.values() if v)} ({sum(len(v) for v in ctest_refs.values())} paths)")
     print(f"- top directories: {by_dir.most_common(20)}")
 
 
