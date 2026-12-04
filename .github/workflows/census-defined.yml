@@ -1,0 +1,264 @@
+name: census-defined
+
+# The 7 built-in fingerprints on all symbols against defined symbols only, on
+# ELF (the SDK, the runner's /usr, postgres:16), Mach-O (Homebrew on macOS)
+# and PE (Windows DLLs) (waybill spec 1688, #1814). Read with readelf, Apple
+# nm and llvm-readobj; waybill is not run unless both refs are given, in
+# which case every root is also scanned by waybill at both refs, so the
+# probe's prediction can be checked against what waybill emits (SC-002,
+# SC-003).
+
+on:
+  workflow_dispatch:
+    inputs:
+      waybill_ref:
+        description: "waybill ref under test (empty: probe only)"
+        type: string
+        default: ""
+      base_ref:
+        description: "waybill ref to compare against (empty: probe only)"
+        type: string
+        default: ""
+      tarball:
+        type: string
+        default: therock-dist-linux-gfx1150-7.14.0a20260612.tar.gz
+      version_id:
+        type: string
+        default: nC_zQeaccuo2uqpYvvLJV2rismYLhW5t
+      expected_size:
+        type: string
+        default: "3317540625"
+
+permissions:
+  contents: read
+
+env:
+  POSTGRES_IMAGE: docker.io/library/postgres@sha256:4c9405bdf36a7a96c5637acec4b39545681f0d2154a7b1e622890607aad6bf56
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Validate inputs
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$TARBALL" =~ ^therock-dist-linux-[A-Za-z0-9._-]+\.tar\.gz$ ]] || { echo "bad tarball name"; exit 1; }
+          [[ "$VERSION_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad version id"; exit 1; }
+          [[ "$EXPECTED_SIZE" =~ ^[0-9]+$ ]] || { echo "bad size"; exit 1; }
+          [[ "$WAYBILL_REF" =~ ^[A-Za-z0-9._/-]*$ && "$BASE_REF" =~ ^[A-Za-z0-9._/-]*$ ]] || { echo "bad ref"; exit 1; }
+          { [ -z "$WAYBILL_REF" ] && [ -z "$BASE_REF" ]; } || { [ -n "$WAYBILL_REF" ] && [ -n "$BASE_REF" ]; } || { echo "give both refs or neither"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Choose a work directory
+        run: |
+          set -euo pipefail
+          avail_mnt=$(df --output=avail -B1G /mnt 2>/dev/null | tail -n 1 | tr -d ' ' || echo 0)
+          if [ "${avail_mnt:-0}" -ge 25 ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$(id -u):$(id -g)" /mnt/work
+            echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          else
+            echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download and extract the SDK
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/sdk"
+          url="https://rocm.nightlies.amd.com/tarball/${TARBALL}?versionId=${VERSION_ID}"
+          curl -fsSL --retry 3 --retry-delay 10 -o "$WORK/sdk.tar.gz" "$url"
+          size=$(stat -c %s "$WORK/sdk.tar.gz")
+          [ "$size" = "$EXPECTED_SIZE" ] || { echo "size $size != expected $EXPECTED_SIZE"; exit 1; }
+          sha256sum "$WORK/sdk.tar.gz"
+          tar -xzf "$WORK/sdk.tar.gz" -C "$WORK/sdk"
+          rm -f "$WORK/sdk.tar.gz"
+
+      - name: Export postgres:16
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/postgres16"
+          docker pull "$POSTGRES_IMAGE"
+          cid=$(docker create "$POSTGRES_IMAGE")
+          docker export "$cid" | tar -x -C "$WORK/postgres16" --exclude='dev/*'
+          docker rm "$cid" >/dev/null
+          du -sh "$WORK/postgres16"
+
+      - name: Census
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          echo "## census-defined linux ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -B fixture/census/defined_symbols.py \
+            --existing fixture/census/defined/existing7.json --bundled fixture/census/defined/bundled15.json \
+            --expect elf \
+            --root "sdk=$WORK/sdk" --root "usr-lib=/usr/lib" --root "usr-bin=/usr/bin" \
+            --root "postgres16=$WORK/postgres16" --out out/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum fixture/census/defined_symbols.py fixture/census/defined/*.json out/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(ID|VERSION_ID)=' /etc/os-release | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan every root with waybill at both refs
+        if: inputs.waybill_ref != ''
+        env:
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          for side in base branch; do
+            ref=$([ "$side" = base ] && echo "$BASE_REF" || echo "$WAYBILL_REF")
+            git clone -q --filter=blob:none https://github.com/kusari-oss/waybill "$WORK/$side"
+            git -C "$WORK/$side" checkout -q "$ref"
+            (cd "$WORK/$side" && cargo build --release -p waybill)
+            echo "$side $(git -C "$WORK/$side" rev-parse HEAD)" | tee -a out/refs.txt
+          done
+          for side in base branch; do
+            for root in "sdk=$WORK/sdk" "usr-lib=/usr/lib" "usr-bin=/usr/bin" "postgres16=$WORK/postgres16"; do
+              label=${root%%=*}; dir=${root#*=}
+              HOME="$RUNNER_TEMP/home-$side" "$WORK/$side/target/release/waybill" --offline sbom scan --path "$dir" \
+                --no-deep-hash --format cyclonedx-json --output "cyclonedx-json=out/$side-$label.cdx.json" \
+                > /dev/null 2> "out/$side-$label.log"
+            done
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-defined-linux
+          path: out/
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Census
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          prefix=$(brew --prefix)
+          echo "CELLAR=$prefix/Cellar" >> "$GITHUB_ENV"
+          echo "## census-defined macos ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          sw_vers | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I -B fixture/census/defined_symbols.py \
+            --existing fixture/census/defined/existing7.json --bundled fixture/census/defined/bundled15.json \
+            --expect macho \
+            --root "usr-bin=/usr/bin" --root "usr-lib=/usr/lib" --root "usr-libexec=/usr/libexec" \
+            --root "brew-cellar=$prefix/Cellar" --out out/macos.json | tee -a "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 fixture/census/defined_symbols.py fixture/census/defined/*.json out/macos.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan every root with waybill at both refs
+        if: inputs.waybill_ref != ''
+        env:
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          for side in base branch; do
+            ref=$([ "$side" = base ] && echo "$BASE_REF" || echo "$WAYBILL_REF")
+            git clone -q --filter=blob:none https://github.com/kusari-oss/waybill "$RUNNER_TEMP/$side"
+            git -C "$RUNNER_TEMP/$side" checkout -q "$ref"
+            (cd "$RUNNER_TEMP/$side" && cargo build --release -p waybill)
+            echo "$side $(git -C "$RUNNER_TEMP/$side" rev-parse HEAD)" | tee -a out/refs.txt
+          done
+          for side in base branch; do
+            for root in "usr-bin=/usr/bin" "usr-lib=/usr/lib" "usr-libexec=/usr/libexec" "brew-cellar=$CELLAR"; do
+              label=${root%%=*}; dir=${root#*=}
+              HOME="$RUNNER_TEMP/home-$side" "$RUNNER_TEMP/$side/target/release/waybill" --offline sbom scan --path "$dir" \
+                --no-deep-hash --format cyclonedx-json --output "cyclonedx-json=out/$side-$label.cdx.json" \
+                > /dev/null 2> "out/$side-$label.log"
+            done
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-defined-macos
+          path: out/
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Collect the roots
+        run: |
+          set -euo pipefail
+          # System32's own DLLs, top level only, copied so that the probe and
+          # waybill read the same files.
+          mkdir -p "$RUNNER_TEMP/system32-dlls"
+          find /c/Windows/System32 -maxdepth 1 -type f -iname '*.dll' -exec cp {} "$RUNNER_TEMP/system32-dlls/" \; 2>/dev/null || true
+          find "$RUNNER_TEMP/system32-dlls" -type f | wc -l
+          roots="system32-dlls=$RUNNER_TEMP/system32-dlls"
+          for d in "/c/Program Files/Git/mingw64/bin" "/c/Program Files/Git/usr/bin" "/c/Strawberry/c/bin"; do
+            [ -d "$d" ] && roots="$roots|$(basename "$(dirname "$d")")-$(basename "$d")=$d"
+          done
+          echo "ROOTS=$roots" >> "$GITHUB_ENV"
+          echo "roots: $roots"
+
+      - name: Census
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          echo "## census-defined windows ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          args=()
+          IFS='|' read -ra rs <<< "$ROOTS"
+          for r in "${rs[@]}"; do args+=(--root "$(cygpath -w "${r#*=}" | sed "s|^|${r%%=*}=|")"); done
+          python -I -B fixture/census/defined_symbols.py \
+            --existing fixture/census/defined/existing7.json --bundled fixture/census/defined/bundled15.json \
+            --expect pe "${args[@]}" --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum fixture/census/defined_symbols.py fixture/census/defined/*.json out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan every root with waybill at both refs
+        if: inputs.waybill_ref != ''
+        env:
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set -euo pipefail
+          for side in base branch; do
+            ref=$([ "$side" = base ] && echo "$BASE_REF" || echo "$WAYBILL_REF")
+            git clone -q --filter=blob:none https://github.com/kusari-oss/waybill "$RUNNER_TEMP/$side"
+            git -C "$RUNNER_TEMP/$side" checkout -q "$ref"
+            (cd "$RUNNER_TEMP/$side" && cargo build --release -p waybill)
+            echo "$side $(git -C "$RUNNER_TEMP/$side" rev-parse HEAD)" | tee -a out/refs.txt
+          done
+          IFS='|' read -ra rs <<< "$ROOTS"
+          for side in base branch; do
+            for r in "${rs[@]}"; do
+              label=${r%%=*}; dir=$(cygpath -w "${r#*=}")
+              HOME="$RUNNER_TEMP/home-$side" USERPROFILE="$RUNNER_TEMP/home-$side" \
+                "$RUNNER_TEMP/$side/target/release/waybill.exe" --offline sbom scan --path "$dir" \
+                --no-deep-hash --format cyclonedx-json --output "cyclonedx-json=out/$side-$label.cdx.json" \
+                > /dev/null 2> "out/$side-$label.log"
+            done
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-defined-windows
+          path: out/
