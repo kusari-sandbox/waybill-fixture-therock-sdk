@@ -7,7 +7,11 @@ For every CTestTestfile.cmake under <root> that contains `include(`:
 - each included script's text, with the script's own target name replaced by
   `<T>` so identical shapes collapse; distinct shapes are kept with counts;
 - every `TEST_EXECUTABLE` argument found in a script, verbatim;
-- whether a regular file named `<T>` exists in the CTest file's directory
+- the executable name: the last path segment of `TEST_EXECUTABLE`. The
+  script's file name carries a hash suffix (`RTC-b12d07c_include.cmake` for
+  `RTC`), so it is not the executable's name. Shapes collapse with both the
+  script's name and the executable's replaced (`<S>`, `<E>`);
+- whether a regular file of that name exists in the CTest file's directory
   tree, and whether it is ELF.
 Also: every regular file under each such CTest file's directory, with size
 and whether it is ELF. Reads files only; runs nothing; does not evaluate CMake.
@@ -60,15 +64,20 @@ def main(root, out):
             p = inc if os.path.isabs(inc) else os.path.normpath(os.path.join(base, inc))
             rec = {"include": inc, "exists": os.path.isfile(p)}
             m = re.match(r"(.+?)_include\.cmake$", os.path.basename(inc))
-            target = m.group(1) if m else None
-            rec["target"] = target
+            script = m.group(1) if m else None
+            target = None
             if rec["exists"]:
                 s = open(p, errors="replace").read()
                 rec["sha256"] = sha256(p)
                 rec["test_executable_args"] = re.findall(r"TEST_EXECUTABLE\s+([^\s)]+)", s)
-                norm = s.replace(target, "<T>") if target else s
+                if len(rec["test_executable_args"]) == 1:
+                    target = rec["test_executable_args"][0].rstrip("/").rsplit("/", 1)[-1]
+                norm = s.replace(script, "<S>") if script else s
+                norm = re.sub(r"(?<![A-Za-z0-9_])" + re.escape(target) + r"(?![A-Za-z0-9_])", "<E>", norm) if target else norm
                 shapes[norm] += 1
                 shape_examples.setdefault(norm, os.path.relpath(p, root))
+            rec["script"] = script
+            rec["target"] = target
             if target:
                 hits = []
                 for d, _, fs in os.walk(base):
