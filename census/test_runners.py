@@ -35,16 +35,19 @@ import sys
 # Research R2: candidate runner evidence per framework. Mangled-name prefixes
 # (C++) or exact names (C). Kind: test or benchmark.
 FRAMEWORKS = {
-    "googletest": ("test", [b"_ZN7testing8UnitTest3RunEv", b"_ZN7testing14InitGoogleTest", b"_ZN7testing8internal17InitGoogleTestImpl"]),
-    "google-benchmark": ("benchmark", [b"_ZN9benchmark22RunSpecifiedBenchmarks", b"_ZN9benchmark10Initialize"]),
-    "catch2": ("test", [b"_ZN5Catch7Session3run", b"_ZN5Catch7SessionC"]),
-    "doctest": ("test", [b"_ZN7doctest7Context3run", b"_ZN7doctest7ContextC"]),
-    "boost-test": ("test", [b"_ZN5boost9unit_test14unit_test_main"]),
-    "cmocka": ("test", [b"_cmocka_run_group_tests"]),
-    "unity": ("test", [b"UnityBegin", b"UnityEnd"]),
-    "glib-test": ("test", [b"g_test_run", b"g_test_init"]),
-    "check": ("test", [b"srunner_run_all"]),
-    "cppunit": ("test", [b"_ZN7CppUnit10TextRunner", b"_ZN7CppUnit8TestRunner"]),
+    # framework: (kind, runner symbols, init or helper symbols). A runner is
+    # what runs the tests; an init function can be called by a product (a
+    # GTK build tool imports g_test_*: census-1706 run 48065391254).
+    "googletest": ("test", [b"_ZN7testing8UnitTest3RunEv"], [b"_ZN7testing14InitGoogleTest", b"_ZN7testing8internal17InitGoogleTestImpl"]),
+    "google-benchmark": ("benchmark", [b"_ZN9benchmark22RunSpecifiedBenchmarks"], [b"_ZN9benchmark10Initialize"]),
+    "catch2": ("test", [b"_ZN5Catch7Session3run"], [b"_ZN5Catch7SessionC"]),
+    "doctest": ("test", [b"_ZN7doctest7Context3run"], [b"_ZN7doctest7ContextC"]),
+    "boost-test": ("test", [b"_ZN5boost9unit_test14unit_test_main"], []),
+    "cmocka": ("test", [b"_cmocka_run_group_tests"], []),
+    "unity": ("test", [b"UnityEnd"], [b"UnityBegin"]),
+    "glib-test": ("test", [b"g_test_run"], [b"g_test_init"]),
+    "check": ("test", [b"srunner_run_all"], []),
+    "cppunit": ("test", [b"_ZN7CppUnit10TextRunner3run", b"_ZN7CppUnit8TestRunner3run"], []),
 }
 # Strings a framework's own `main` prints.
 MAIN_STRINGS = {
@@ -141,17 +144,19 @@ class Elf:
 
 def evidence_of(elf, data):
     out = {}
-    for fw, (_, pats) in FRAMEWORKS.items():
+    for fw, (_, runner, init) in FRAMEWORKS.items():
         how = set()
         for table, syms in elf.symbols.items():
             for name, defined, bind in syms:
-                if exact_or_prefix(name, pats):
+                for role, pats in (("runner", runner), ("init", init)):
+                    if not exact_or_prefix(name, pats):
+                        continue
                     if not defined and table == "dynsym":
-                        how.add("imported")
+                        how.add(f"imported-{role}")
                     elif defined and table == "dynsym":
-                        how.add("defined-dynsym")
+                        how.add(f"defined-dynsym-{role}")
                     elif defined:
-                        how.add("defined-symtab")
+                        how.add(f"symtab-{role}")
         if any(s in data for s in MAIN_STRINGS.get(fw, [])):
             how.add("framework-main-string")
         if any(s in data for s in FRAMEWORK_STRINGS.get(fw, [])):

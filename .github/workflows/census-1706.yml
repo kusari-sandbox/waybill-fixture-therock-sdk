@@ -35,7 +35,7 @@ on:
       control_packages:
         description: "Ubuntu packages that ship frameworks or tools as products (evidence)"
         type: string
-        default: "libgtest-dev libbenchmark-dev libbenchmark-tools catch2 doctest-dev coreutils postgresql-16 redis-tools sysbench fio libglib2.0-bin libgtk-4-bin"
+        default: "libgtest-dev libbenchmark-dev libbenchmark-tools catch2 doctest-dev coreutils postgresql-16 postgresql-client-16 redis-tools sysbench fio libglib2.0-bin libgtk-4-bin"
       snapshot:
         description: "snapshot timestamp for the Ubuntu and Debian indexes"
         type: string
@@ -229,7 +229,7 @@ jobs:
           get doctest https://github.com/doctest/doctest/archive/refs/tags/v2.4.11.tar.gz
           T="$WORK/trees"; mkdir -p "$T"; trees="$GITHUB_WORKSPACE/out/trees.txt"; : > "$trees"
           samples() { # build-dir dest: every executable the build made, but not the build's tool outputs
-            mkdir -p "$2"; find "$1" -type f -perm -u+x ! -name '*.so*' ! -name '*.a' ! -path '*/CMakeFiles/*' -exec cp {} "$2/" \;
+            mkdir -p "$2"; find "$1" -type f -perm -u+x ! -name '*.so*' ! -name '*.a' ! -name '*.sh' ! -path '*/CMakeFiles/*' -exec cp {} "$2/" \; || true
           }
           stripped() { mkdir -p "$2"; cp "$1"/* "$2/"; strip --strip-all "$2"/* 2>/dev/null || true; }
           for mode in shared static; do
@@ -253,12 +253,12 @@ jobs:
           cmake -S src/catch2 -B b/catch2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCATCH_BUILD_EXAMPLES=ON \
             -DCMAKE_INSTALL_PREFIX="$T/catch2-install" >/dev/null
           cmake --build b/catch2 >/dev/null && cmake --install b/catch2 >/dev/null
-          samples b/catch2/examples "$T/catch2-examples"; stripped "$T/catch2-examples" "$T/catch2-examples-stripped"
+          samples b/catch2 "$T/catch2-examples"; stripped "$T/catch2-examples" "$T/catch2-examples-stripped"
           echo "catch2-install product -" >> "$trees"; echo "catch2-examples test -" >> "$trees"; echo "catch2-examples-stripped test -" >> "$trees"
           cmake -S src/doctest -B b/doctest -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOCTEST_WITH_TESTS=ON \
             -DCMAKE_INSTALL_PREFIX="$T/doctest-install" >/dev/null
           cmake --build b/doctest >/dev/null && cmake --install b/doctest >/dev/null
-          samples b/doctest/examples "$T/doctest-examples"; stripped "$T/doctest-examples" "$T/doctest-examples-stripped"
+          samples b/doctest "$T/doctest-examples"; stripped "$T/doctest-examples" "$T/doctest-examples-stripped"
           echo "doctest-install product -" >> "$trees"; echo "doctest-examples test -" >> "$trees"; echo "doctest-examples-stripped test -" >> "$trees"
           ls "$T" | tee -a "$GITHUB_WORKSPACE/out/trees-list.txt"
       - name: Scan and census
