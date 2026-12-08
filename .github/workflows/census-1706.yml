@@ -231,7 +231,7 @@ jobs:
           samples() { # build-dir dest: every executable the build made, but not the build's tool outputs
             mkdir -p "$2"; find "$1" -type f -perm -u+x ! -name '*.so*' ! -name '*.a' ! -name '*.sh' ! -path '*/CMakeFiles/*' -exec cp {} "$2/" \; || true
           }
-          stripped() { mkdir -p "$2"; cp "$1"/* "$2/"; strip --strip-all "$2"/* 2>/dev/null || true; }
+          stripped() { mkdir -p "$2"; for f in "$1"/*; do [ -f "$f" ] && cp "$f" "$2/"; done; for f in "$2"/*; do [ -f "$f" ] && strip --strip-all "$f" 2>/dev/null || true; done; }
           for mode in shared static; do
             sh=OFF; [[ $mode == shared ]] && sh=ON
             cmake -S src/googletest -B "b/gtest-$mode" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=$sh \
@@ -241,6 +241,13 @@ jobs:
             echo "googletest-install-$mode product -" >> "$trees"; echo "gtest-samples-$mode test -" >> "$trees"
           done
           stripped "$T/gtest-samples-static" "$T/gtest-samples-static-stripped"; echo "gtest-samples-static-stripped test -" >> "$trees"
+          # A googletest program with its own main, linked statically: the shape
+          # of programs that carried no evidence (Debian's rocThrust tests).
+          mkdir -p "$T/gtest-own-main"
+          printf '#include <gtest/gtest.h>\nTEST(X, Y) { EXPECT_EQ(1, 1); }\nint main(int c, char** v) { ::testing::InitGoogleTest(&c, v); return RUN_ALL_TESTS(); }\n' > gt.cc
+          g++ -O2 -std=c++17 gt.cc -I"$T/googletest-install-static/include" "$T/googletest-install-static/lib/libgtest.a" -lpthread -o "$T/gtest-own-main/gt"
+          stripped "$T/gtest-own-main" "$T/gtest-own-main-stripped"
+          echo "gtest-own-main test -" >> "$trees"; echo "gtest-own-main-stripped test -" >> "$trees"
           cmake -S src/benchmark -B b/benchmark -G Ninja -DCMAKE_BUILD_TYPE=Release -DBENCHMARK_ENABLE_TESTING=OFF \
             -DBENCHMARK_ENABLE_GTEST_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$T/benchmark-install" >/dev/null
           cmake --build b/benchmark >/dev/null && cmake --install b/benchmark >/dev/null
@@ -250,16 +257,23 @@ jobs:
           g++ -O2 -std=c++17 bm.cc -I"$T/benchmark-install/include" -L"$T/benchmark-install/lib" -lbenchmark -lpthread -o "$T/benchmark-program/bm"
           stripped "$T/benchmark-program" "$T/benchmark-program-stripped"
           echo "benchmark-program benchmark -" >> "$trees"; echo "benchmark-program-stripped benchmark -" >> "$trees"
-          cmake -S src/catch2 -B b/catch2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCATCH_BUILD_EXAMPLES=ON \
-            -DCMAKE_INSTALL_PREFIX="$T/catch2-install" >/dev/null
+          cmake -S src/catch2 -B b/catch2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$T/catch2-install" >/dev/null
           cmake --build b/catch2 >/dev/null && cmake --install b/catch2 >/dev/null
-          samples b/catch2 "$T/catch2-examples"; stripped "$T/catch2-examples" "$T/catch2-examples-stripped"
-          echo "catch2-install product -" >> "$trees"; echo "catch2-examples test -" >> "$trees"; echo "catch2-examples-stripped test -" >> "$trees"
-          cmake -S src/doctest -B b/doctest -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOCTEST_WITH_TESTS=ON \
+          echo "catch2-install product -" >> "$trees"
+          mkdir -p "$T/catch2-program"
+          printf '#include <catch2/catch_test_macros.hpp>\nTEST_CASE("x") { REQUIRE(1 == 1); }\n' > c2.cc
+          g++ -O2 -std=c++17 c2.cc -I"$T/catch2-install/include" -L"$T/catch2-install/lib" -lCatch2Main -lCatch2 -o "$T/catch2-program/c2"
+          stripped "$T/catch2-program" "$T/catch2-program-stripped"
+          echo "catch2-program test -" >> "$trees"; echo "catch2-program-stripped test -" >> "$trees"
+          cmake -S src/doctest -B b/doctest -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOCTEST_WITH_TESTS=OFF \
             -DCMAKE_INSTALL_PREFIX="$T/doctest-install" >/dev/null
           cmake --build b/doctest >/dev/null && cmake --install b/doctest >/dev/null
-          samples b/doctest "$T/doctest-examples"; stripped "$T/doctest-examples" "$T/doctest-examples-stripped"
-          echo "doctest-install product -" >> "$trees"; echo "doctest-examples test -" >> "$trees"; echo "doctest-examples-stripped test -" >> "$trees"
+          echo "doctest-install product -" >> "$trees"
+          mkdir -p "$T/doctest-program"
+          printf '#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN\n#include <doctest/doctest.h>\nTEST_CASE("x") { CHECK(1 == 1); }\n' > dt.cc
+          g++ -O2 -std=c++17 dt.cc -I"$T/doctest-install/include" -o "$T/doctest-program/dt"
+          stripped "$T/doctest-program" "$T/doctest-program-stripped"
+          echo "doctest-program test -" >> "$trees"; echo "doctest-program-stripped test -" >> "$trees"
           ls "$T" | tee -a "$GITHUB_WORKSPACE/out/trees-list.txt"
       - name: Scan and census
         env:
