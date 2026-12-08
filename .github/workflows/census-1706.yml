@@ -1,0 +1,114 @@
+name: census-1706
+
+# waybill spec 1706 (#1896): test and benchmark programs recognised by what is
+# inside them, across projects. Stage `candidates` searches Ubuntu's and
+# Debian's file indexes (pinned snapshots) for packages that ship tests,
+# downloads a sample and records, per ELF file, the runner evidence
+# (census/test_runners.py). Everything is downloaded here, in CI, and nowhere
+# else. Package names are used only to find candidates, never as evidence.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        type: choice
+        options: [candidates]
+        default: candidates
+      snapshot:
+        description: "snapshot timestamp for the Ubuntu and Debian indexes"
+        type: string
+        default: "20261201T000000Z"
+      sample:
+        description: "how many candidate packages to download"
+        type: string
+        default: "80"
+
+permissions:
+  contents: read
+
+jobs:
+  candidates:
+    if: inputs.stage == 'candidates'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Validate inputs
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+          SAMPLE: ${{ inputs.sample }}
+        run: |
+          set -euo pipefail
+          [[ "$SNAPSHOT" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "bad snapshot"; exit 1; }
+          [[ "$SAMPLE" =~ ^[0-9]+$ ]] || { echo "bad sample"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+      - name: Fetch the file indexes
+        env:
+          SNAPSHOT: ${{ inputs.snapshot }}
+        run: |
+          set -euo pipefail
+          mkdir -p idx out
+          curl -fsSL --retry 3 -o idx/ubuntu-noble-Contents-amd64.gz \
+            "https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT}/dists/noble/Contents-amd64.gz"
+          for c in main contrib; do
+            curl -fsSL --retry 3 -o "idx/debian-trixie-${c}-Contents-amd64.gz" \
+              "https://snapshot.debian.org/archive/debian/${SNAPSHOT}/dists/trixie/${c}/Contents-amd64.gz"
+          done
+          { echo "## Indexes (snapshot ${SNAPSHOT})"; echo; echo '| index | sha256 | bytes |'; echo '|---|---|---|'
+            for f in idx/*; do echo "| \`$(basename "$f")\` | \`$(sha256sum "$f" | cut -d' ' -f1)\` | $(stat -c %s "$f") |"; done; echo; } \
+            | tee -a "$GITHUB_STEP_SUMMARY" out/indexes.md
+      - name: Candidate packages
+        run: |
+          set -euo pipefail
+          python3 -I -B fixture/census/test_runners.py candidates idx/*.gz --out out/candidates.json \
+            | tee out/candidates.txt
+          { echo '## Candidate packages'; echo; echo '```'; cat out/candidates.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Download, extract and census a sample (Ubuntu noble)
+        env:
+          SAMPLE: ${{ inputs.sample }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          mkdir -p debs trees
+          python3 -I -B -c 'import json,sys; [print(x["package"]) for x in json.load(open("out/candidates.json")) if "ubuntu" in ",".join(x["sources"])][:int(sys.argv[1])]' "$SAMPLE" > out/sample.txt || true
+          head -n "$SAMPLE" out/sample.txt > out/sample-n.txt
+          : > out/downloaded.md
+          while read -r pkg; do
+            [[ "$pkg" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || continue
+            (cd debs && apt-get download -q "$pkg" >/dev/null 2>&1) || { echo "| $pkg | not downloadable | |" >> out/downloaded.md; continue; }
+            deb=$(ls debs/"${pkg}"_*.deb 2>/dev/null | head -n 1) || true
+            [[ -n "$deb" ]] || continue
+            echo "| $(basename "$deb") | $(sha256sum "$deb" | cut -d' ' -f1) | $(stat -c %s "$deb") |" >> out/downloaded.md
+            mkdir -p "trees/$pkg" && dpkg-deb -x "$deb" "trees/$pkg" && rm -f "$deb"
+            rules="installed-tests"; [[ "$pkg" == *-tests ]] && rules="installed-tests,package-tests"
+            python3 -I -B fixture/census/test_runners.py evidence "trees/$pkg" unknown "out/evidence-$pkg.json" --label-rules "$rules" > /dev/null
+          done < out/sample-n.txt
+          python3 -I -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY" out/sample-summary.md
+          import json, glob, os, collections
+          rows = []
+          tot = collections.Counter()
+          for f in sorted(glob.glob("out/evidence-*.json")):
+              r = json.load(open(f))
+              pkg = os.path.basename(f)[len("evidence-"):-len(".json")]
+              fws = sorted(r["per-framework"])
+              prog = r["summary"].get("program-with-evidence", 0)
+              lib = r["summary"].get("library-with-evidence", 0)
+              rows.append((pkg, r["files"], prog, lib, ",".join(fws)))
+              for fw in fws:
+                  tot[fw] += 1
+          print("## Sample: ELF files with runner evidence, per package\n")
+          print("| package | ELF files | programs with evidence | libraries with evidence | frameworks |")
+          print("|---|---|---|---|---|")
+          for row in rows:
+              if row[2] or row[3]:
+                  print("| " + " | ".join(str(x) for x in row) + " |")
+          print(f"\n{sum(1 for r in rows if r[2] or r[3])} of {len(rows)} sampled packages carry evidence; packages per framework: {dict(tot)}")
+          PY
+          { echo; echo '## Downloaded'; echo; echo '| deb | sha256 | bytes |'; echo '|---|---|---|'; cat out/downloaded.md; } >> out/sample-summary.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1706-candidates
+          path: out/
