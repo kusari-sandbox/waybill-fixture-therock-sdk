@@ -6,14 +6,36 @@ name: census-1706
 # downloads a sample and records, per ELF file, the runner evidence
 # (census/test_runners.py). Everything is downloaded here, in CI, and nowhere
 # else. Package names are used only to find candidates, never as evidence.
+#
+# Stage `evidence` records the same per-file evidence, with ground-truth
+# labels from provenance and what waybill scopes, on: the pinned ROCm SDK;
+# Ubuntu packages that ship tests and control packages; and googletest,
+# Google Benchmark, Catch2 and doctest built from pinned releases (their
+# installs are controls, their samples and examples are test programs).
 
 on:
   workflow_dispatch:
     inputs:
       stage:
         type: choice
-        options: [candidates]
+        options: [candidates, evidence]
         default: candidates
+      base_ref:
+        description: "waybill ref for the baseline scan (evidence)"
+        type: string
+        default: "main"
+      waybill_ref:
+        description: "waybill ref under test (evidence; empty: baseline only)"
+        type: string
+        default: ""
+      tests_packages:
+        description: "Ubuntu packages that ship tests (evidence)"
+        type: string
+        default: "libglib2.0-tests gtk-4-tests libsoup-3.0-tests dbus-tests fwupd-tests librocprim-tests librocthrust-tests"
+      control_packages:
+        description: "Ubuntu packages that ship frameworks or tools as products (evidence)"
+        type: string
+        default: "libgtest-dev libbenchmark-dev libbenchmark-tools catch2 doctest-dev coreutils postgresql-16 redis-tools sysbench fio libglib2.0-bin libgtk-4-bin"
       snapshot:
         description: "snapshot timestamp for the Ubuntu and Debian indexes"
         type: string
@@ -111,4 +133,167 @@ jobs:
         if: always()
         with:
           name: census-1706-candidates
+          path: out/
+
+  evidence:
+    if: inputs.stage == 'evidence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [rocm, debs, frameworks]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+      - name: Choose a work directory
+        run: |
+          set -euo pipefail
+          avail_mnt=$(df --output=avail -B1G /mnt 2>/dev/null | tail -n 1 | tr -d ' ' || echo 0)
+          if [ "${avail_mnt:-0}" -ge 25 ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$(id -u):$(id -g)" /mnt/work
+            echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          else
+            echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          fi
+          mkdir -p out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: kusari-oss/waybill
+          ref: ${{ inputs.base_ref }}
+          path: wb-base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.waybill_ref != ''
+        with:
+          persist-credentials: false
+          repository: kusari-oss/waybill
+          ref: ${{ inputs.waybill_ref }}
+          path: wb-new
+      - name: Build waybill
+        env:
+          HAS_NEW: ${{ inputs.waybill_ref != '' }}
+        run: |
+          set -euo pipefail
+          refs="base"; [[ "$HAS_NEW" == "true" ]] && refs="base new"
+          for r in $refs; do (cd "wb-$r" && cargo build --release -p waybill); echo "$r $(git -C "wb-$r" rev-parse HEAD)" | tee -a out/refs.txt; done
+          echo "REFS=$refs" >> "$GITHUB_ENV"
+      - name: Trees (rocm)
+        if: matrix.target == 'rocm'
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/trees/rocm-sdk"
+          url="https://rocm.nightlies.amd.com/tarball/therock-dist-linux-gfx1150-7.14.0a20260612.tar.gz?versionId=nC_zQeaccuo2uqpYvvLJV2rismYLhW5t"
+          curl -fsSL --retry 3 --retry-delay 10 -o "$WORK/sdk.tar.gz" "$url"
+          [ "$(stat -c %s "$WORK/sdk.tar.gz")" = "3317540625" ] || { echo "size mismatch"; exit 1; }
+          echo "| rocm-sdk | $(sha256sum "$WORK/sdk.tar.gz" | cut -d' ' -f1) |" >> out/inputs.md
+          tar -xzf "$WORK/sdk.tar.gz" -C "$WORK/trees/rocm-sdk" && rm -f "$WORK/sdk.tar.gz"
+          echo "rocm-sdk unknown -" > out/trees.txt
+      - name: Trees (debs)
+        if: matrix.target == 'debs'
+        env:
+          TESTS: ${{ inputs.tests_packages }}
+          CONTROLS: ${{ inputs.control_packages }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          mkdir -p "$WORK/debs"
+          : > out/trees.txt
+          fetch() { # package label rules
+            local pkg="$1"
+            [[ "$pkg" =~ ^[a-z0-9][a-z0-9.+-]*$ ]] || return 0
+            (cd "$WORK/debs" && apt-get download -q "$pkg" >/dev/null 2>&1) || { echo "| $pkg | not downloadable |" >> out/inputs.md; return 0; }
+            local deb; deb=$(ls "$WORK/debs/${pkg}"_*.deb | head -n 1)
+            echo "| $(basename "$deb") | $(sha256sum "$deb" | cut -d' ' -f1) |" >> out/inputs.md
+            mkdir -p "$WORK/trees/$pkg" && dpkg-deb -x "$deb" "$WORK/trees/$pkg" && rm -f "$deb"
+            echo "$pkg $2 $3" >> out/trees.txt
+          }
+          for p in $TESTS; do r="installed-tests"; [[ "$p" == *-tests ]] && r="installed-tests,package-tests"; fetch "$p" unknown "$r"; done
+          for p in $CONTROLS; do fetch "$p" product -; done
+      - name: Trees (frameworks)
+        if: matrix.target == 'frameworks'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq ninja-build >/dev/null
+          cd "$WORK"
+          get() { # name url
+            curl -fsSL --retry 3 -o "$1.tar.gz" "$2"
+            echo "| $1 | $(sha256sum "$1.tar.gz" | cut -d' ' -f1) | $2 |" >> "$GITHUB_WORKSPACE/out/inputs.md"
+            mkdir -p "src/$1" && tar -xzf "$1.tar.gz" -C "src/$1" --strip-components=1
+          }
+          get googletest https://github.com/google/googletest/archive/refs/tags/v1.15.2.tar.gz
+          get benchmark https://github.com/google/benchmark/archive/refs/tags/v1.9.1.tar.gz
+          get catch2 https://github.com/catchorg/Catch2/archive/refs/tags/v3.7.1.tar.gz
+          get doctest https://github.com/doctest/doctest/archive/refs/tags/v2.4.11.tar.gz
+          T="$WORK/trees"; mkdir -p "$T"; trees="$GITHUB_WORKSPACE/out/trees.txt"; : > "$trees"
+          samples() { # build-dir dest: every executable the build made, but not the build's tool outputs
+            mkdir -p "$2"; find "$1" -type f -perm -u+x ! -name '*.so*' ! -name '*.a' ! -path '*/CMakeFiles/*' -exec cp {} "$2/" \;
+          }
+          stripped() { mkdir -p "$2"; cp "$1"/* "$2/"; strip --strip-all "$2"/* 2>/dev/null || true; }
+          for mode in shared static; do
+            sh=OFF; [[ $mode == shared ]] && sh=ON
+            cmake -S src/googletest -B "b/gtest-$mode" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=$sh \
+              -Dgtest_build_samples=ON -DCMAKE_INSTALL_PREFIX="$T/googletest-install-$mode" >/dev/null
+            cmake --build "b/gtest-$mode" >/dev/null && cmake --install "b/gtest-$mode" >/dev/null
+            samples "b/gtest-$mode/googletest" "$T/gtest-samples-$mode"
+            echo "googletest-install-$mode product -" >> "$trees"; echo "gtest-samples-$mode test -" >> "$trees"
+          done
+          stripped "$T/gtest-samples-static" "$T/gtest-samples-static-stripped"; echo "gtest-samples-static-stripped test -" >> "$trees"
+          cmake -S src/benchmark -B b/benchmark -G Ninja -DCMAKE_BUILD_TYPE=Release -DBENCHMARK_ENABLE_TESTING=OFF \
+            -DBENCHMARK_ENABLE_GTEST_TESTS=OFF -DCMAKE_INSTALL_PREFIX="$T/benchmark-install" >/dev/null
+          cmake --build b/benchmark >/dev/null && cmake --install b/benchmark >/dev/null
+          echo "benchmark-install product -" >> "$trees"
+          mkdir -p "$T/benchmark-program"
+          printf '#include <benchmark/benchmark.h>\nstatic void BM_x(benchmark::State& s){for(auto _:s){benchmark::DoNotOptimize(s.iterations());}}\nBENCHMARK(BM_x);\nBENCHMARK_MAIN();\n' > bm.cc
+          g++ -O2 -std=c++17 bm.cc -I"$T/benchmark-install/include" -L"$T/benchmark-install/lib" -lbenchmark -lpthread -o "$T/benchmark-program/bm"
+          stripped "$T/benchmark-program" "$T/benchmark-program-stripped"
+          echo "benchmark-program benchmark -" >> "$trees"; echo "benchmark-program-stripped benchmark -" >> "$trees"
+          cmake -S src/catch2 -B b/catch2 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCATCH_BUILD_EXAMPLES=ON \
+            -DCMAKE_INSTALL_PREFIX="$T/catch2-install" >/dev/null
+          cmake --build b/catch2 >/dev/null && cmake --install b/catch2 >/dev/null
+          samples b/catch2/examples "$T/catch2-examples"; stripped "$T/catch2-examples" "$T/catch2-examples-stripped"
+          echo "catch2-install product -" >> "$trees"; echo "catch2-examples test -" >> "$trees"; echo "catch2-examples-stripped test -" >> "$trees"
+          cmake -S src/doctest -B b/doctest -G Ninja -DCMAKE_BUILD_TYPE=Release -DDOCTEST_WITH_TESTS=ON \
+            -DCMAKE_INSTALL_PREFIX="$T/doctest-install" >/dev/null
+          cmake --build b/doctest >/dev/null && cmake --install b/doctest >/dev/null
+          samples b/doctest/examples "$T/doctest-examples"; stripped "$T/doctest-examples" "$T/doctest-examples-stripped"
+          echo "doctest-install product -" >> "$trees"; echo "doctest-examples test -" >> "$trees"; echo "doctest-examples-stripped test -" >> "$trees"
+          ls "$T" | tee -a "$GITHUB_WORKSPACE/out/trees-list.txt"
+      - name: Scan and census
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/docs"
+          while read -r tree label rules; do
+            for r in $REFS; do
+              o="$WORK/docs/$tree.$r.cdx.json"
+              HOME="$RUNNER_TEMP/home" "wb-$r/target/release/waybill" --offline sbom scan --path "$WORK/trees/$tree" --no-deep-hash \
+                --format cyclonedx-json --output "cyclonedx-json=$o" 2> "out/$tree.$r.stderr.txt" || echo "$tree $r scan failed" >> out/failures.txt
+              args=(); [[ "$rules" != "-" ]] && args=(--label-rules "$rules")
+              python3 -I -B fixture/census/test_runners.py evidence "$WORK/trees/$tree" "$label" "out/$tree.$r.evidence.json" \
+                --cdx "$o" "${args[@]}" > /dev/null
+            done
+          done < out/trees.txt
+          python3 -I -B - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY" out/summary.md
+          import json, glob, os, collections
+          print("## Evidence per tree\n")
+          print("| tree | ref | ELF | programs w/ evidence | libraries w/ evidence | labels | evidence per framework | waybill-scoped among files with evidence |")
+          print("|---|---|---|---|---|---|---|---|")
+          for f in sorted(glob.glob("out/*.evidence.json")):
+              r = json.load(open(f))
+              tree, ref = os.path.basename(f)[:-len(".evidence.json")].rsplit(".", 1)
+              s = r["summary"]
+              labels = {k[6:]: v for k, v in s.items() if k.startswith("label:")}
+              fw = {k: {h[4:]: n for h, n in v.items() if h.startswith("how:")} for k, v in r["per-framework"].items()}
+              scoped = collections.Counter(str(d["waybill-scope"]) for d in r["detail"] if d["evidence"] and d["waybill-scope"])
+              print(f"| {tree} | {ref} | {r['files']} | {s.get('program-with-evidence', 0)} | {s.get('library-with-evidence', 0)} | {labels} | {fw} | {dict(scoped)} |")
+          PY
+          { echo; echo '## Inputs'; echo; cat out/inputs.md; echo; echo '```'; cat out/refs.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1706-evidence-${{ matrix.target }}
           path: out/

@@ -12,8 +12,9 @@ whether it keeps a .symtab, and a ground-truth label from provenance only:
     otherwise;
   - --label-rules adds provenance labels: `installed-tests` (a file under
     `/installed-tests/`), `package-tests` (the tree is a `*-tests` package);
-  - with --cdx, a file waybill already test-scopes is labelled `test` by
-    that declaration (and its derivation recorded).
+  - with --cdx, a file spec 1533's declarations test-scope is labelled
+    `test`. What waybill scoped, by any rule, is recorded separately in
+    `waybill-scope`, so the label never comes from the rule under measure.
 Labels only measure rules. Never used as evidence.
 
 `candidates` reads Debian/Ubuntu `Contents-<arch>.gz` indexes and lists
@@ -48,6 +49,16 @@ FRAMEWORKS = {
 # Strings a framework's own `main` prints.
 MAIN_STRINGS = {
     "googletest": [b"Running main() from "],
+}
+# Candidate strings a framework compiles into every program that uses it
+# (flag help, version banners): upstream text, independent of the builder.
+# Whether each appears, and only where the framework runs, is measured.
+FRAMEWORK_STRINGS = {
+    "googletest": [b"This program contains tests written using Google Test"],
+    "google-benchmark": [b"benchmark_list_tests"],
+    "catch2": [b"Catch2 v"],
+    "doctest": [b"[doctest] doctest version is"],
+    "boost-test": [b"Boost.Test"],
 }
 
 
@@ -141,9 +152,10 @@ def evidence_of(elf, data):
                         how.add("defined-dynsym")
                     elif defined:
                         how.add("defined-symtab")
-        main = any(s in data for s in MAIN_STRINGS.get(fw, []))
-        if main:
+        if any(s in data for s in MAIN_STRINGS.get(fw, [])):
             how.add("framework-main-string")
+        if any(s in data for s in FRAMEWORK_STRINGS.get(fw, [])):
+            how.add("framework-string")
         if how:
             out[fw] = sorted(how)
     return out
@@ -156,6 +168,10 @@ def walk_tree(tree):
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
             yield p
+
+
+# Spec 1533's declaration rules: the only waybill derivations used as labels.
+DECLARATION_DERIVATIONS = {"ctest-declaration", "ctest-discovery-script", "exported-targets-test-package", "test-directory"}
 
 
 def cdx_scoped(cdx_path, tree):
@@ -205,14 +221,15 @@ def evidence(tree, default_label, out_path, cdx=None, rules=""):
         for n in elf.needed:
             linked_by[n].add(rel)
         label, source = default_label, "tree"
-        if rel in scoped:
+        if scoped.get(rel) in DECLARATION_DERIVATIONS:
             label, source = "test", f"waybill:{scoped[rel]}"
         elif "installed-tests" in rules and "/installed-tests/" in "/" + rel:
             label, source = "test", "installed-tests"
         elif "package-tests" in rules:
             label, source = "test", "package-tests"
         files.append({"path": rel, "kind": kind, "symtab": elf.has_symtab, "soname": elf.soname,
-                      "evidence": evidence_of(elf, data), "label": label, "label-source": source})
+                      "evidence": evidence_of(elf, data), "label": label, "label-source": source,
+                      "waybill-scope": scoped.get(rel, False) if cdx else None})
     for f in files:
         f["linked-by"] = sorted(linked_by.get(f["soname"], set())) if f["soname"] else []
     summary = collections.Counter()
@@ -224,11 +241,14 @@ def evidence(tree, default_label, out_path, cdx=None, rules=""):
             summary[f"{f['kind']}-with-evidence"] += 1
             for fw, how in f["evidence"].items():
                 per_fw[fw][f"{f['kind']}:{f['label']}"] += 1
+                if f["waybill-scope"]:
+                    per_fw[fw][f"waybill-scoped:{f['waybill-scope']}"] += 1
                 for h in how:
                     per_fw[fw][f"how:{h}"] += 1
     report = {"tree": tree, "files": len(files), "summary": dict(sorted(summary.items())),
               "per-framework": {k: dict(sorted(v.items())) for k, v in sorted(per_fw.items())},
-              "skipped": dict(skipped), "detail": [f for f in files if f["evidence"] or f["label"] != default_label]}
+              "skipped": dict(skipped),
+              "detail": [f for f in files if f["evidence"] or f["label"] != default_label or f["waybill-scope"]]}
     json.dump(report, open(out_path, "w"), indent=1, sort_keys=True)
     short = {k: v for k, v in report.items() if k != "detail"}
     short["detail-sample"] = report["detail"][:25]
