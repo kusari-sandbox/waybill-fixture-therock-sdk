@@ -227,6 +227,41 @@ def main():
             runtime_nested += 1
     report["e_nested_in_scoped"] = dict(sorted(e.items()))
     report["e_nested_in_runtime"] = runtime_nested
+    # Per nested PURL: the scopes of its copies' containers. Unanimous
+    # non-runtime PURLs are what spec 1705 FR-012 scopes.
+    per_purl = collections.defaultdict(lambda: {"containers": collections.Counter(), "scoped": 0, "copies": 0, "runtime": []})
+    for c, parent in comps:
+        if parent is None:
+            continue
+        slot = per_purl[c.get("purl")]
+        ps = parent.get("scope") if parent.get("scope") in ("excluded", "optional") else "required"
+        slot["containers"][f"{ps}/{prop(parent, 'waybill:lifecycle-scope')}"] += 1
+        slot["copies"] += 1
+        slot["scoped"] += 1 if c.get("scope") else 0
+        if ps == "required" and len(slot["runtime"]) < 12:
+            slot["runtime"].append(next(iter(locations(parent)), parent.get("name")))
+    unanimous = {k: v for k, v in per_purl.items() if len(v["containers"]) == 1 and not next(iter(v["containers"])).startswith("required")}
+    mixed = {k: v for k, v in per_purl.items() if len(v["containers"]) > 1}
+    report["e_purls"] = {
+        "unanimous-non-runtime": len(unanimous),
+        "unanimous-non-runtime-copies": sum(v["copies"] for v in unanimous.values()),
+        "unanimous-non-runtime-copies-scoped": sum(v["scoped"] for v in unanimous.values()),
+        "mixed": len(mixed),
+        "mixed-detail": {k: {"containers": dict(v["containers"]), "runtime": v["runtime"]} for k, v in sorted(mixed.items(), key=lambda kv: -kv[1]["copies"])[:10]},
+    }
+    # Spec 1705's other effects.
+    vcs = [c for c, _ in comps if any(r.get("type") == "vcs" and str(r.get("url", "")).startswith("git+") for r in c.get("externalReferences", []))]
+    cand = collections.Counter(json.loads(prop(c, "waybill:bundled-candidate"))["reason"] for c, _ in comps if prop(c, "waybill:bundled-candidate"))
+    joined = sum(1 for c, _ in comps for x in json.loads(prop(c, "waybill:embedded-path-binaries") or "[]") if x.get("bundled"))
+    report["i_spec1705"] = {
+        "components-with-pinned-source": len(vcs),
+        "pinned-source-sample": sorted({c.get("purl") for c in vcs})[:8],
+        "therock-manifest-components": sum(1 for c, _ in comps if prop(c, "waybill:source-mechanism") == "therock-manifest"),
+        "therock-sysdeps-components": sorted(c.get("purl") for c, _ in comps if prop(c, "waybill:source-mechanism") == "therock-sysdeps"),
+        "bundled-candidates": dict(cand),
+        "bundled-joined": joined,
+        "c225-file-package-edges": c225.get("file-package-edges"),
+    }
 
     # f
     sysdeps = []
@@ -317,6 +352,7 @@ def main():
     short["d_pairs"] = report["d_bundled_beside_record"]["pairs"]
     short["d_sample"] = report["d_bundled_beside_record"]["detail"][:8]
     short["f"] = {k: v for k, v in report["f_sysdeps"].items() if k != "detail"}
+    short["e_purls"] = {k: v for k, v in report["e_purls"].items() if k != "mixed-detail"}
     print("```json\n" + json.dumps(short, indent=1, sort_keys=True) + "\n```")
 
 
