@@ -170,6 +170,13 @@ def main():
     single = {f: next(iter(ps)) for f, ps in listed_by.items() if len(ps) == 1}
     with_edge = [f for f, p in single.items() if p in deps.get(f, [])]
     top = sorted(single, key=lambda f: -incoming[f])[:15]
+    several = {f: ps for f, ps in listed_by.items() if len(ps) > 1}
+    report["c_several_detail"] = [
+        {"file": by_ref[f].get("name"), "incoming": incoming[f],
+         "packages": sorted(by_ref[p].get("purl") for p in ps),
+         "edges-to": sorted(by_ref[p].get("purl") for p in ps if p in deps.get(f, []))}
+        for f, ps in sorted(several.items(), key=lambda kv: -incoming[kv[0]])[:10]
+    ]
     report["c_files_listed"] = {
         "by-one-package": len(single),
         "by-several-packages": sum(1 for ps in listed_by.values() if len(ps) > 1),
@@ -349,6 +356,7 @@ def main():
     short = {k: v for k, v in report.items() if k not in ("f_sysdeps", "d_bundled_beside_record", "c_files_listed")}
     short["c"] = {k: v for k, v in report["c_files_listed"].items() if k != "top"}
     short["c_top5"] = report["c_files_listed"]["top"][:5]
+    short["c_several"] = report["c_several_detail"]
     short["d_pairs"] = report["d_bundled_beside_record"]["pairs"]
     short["d_sample"] = report["d_bundled_beside_record"]["detail"][:8]
     short["f"] = {k: v for k, v in report["f_sysdeps"].items() if k != "detail"}
