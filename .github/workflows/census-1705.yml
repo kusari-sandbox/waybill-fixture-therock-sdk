@@ -1,0 +1,196 @@
+name: census-1705
+
+# waybill spec 1705 (#1541, #1894, #1820, #1893): versions and graph reach on
+# the pinned SDK tarball and three ROCm wheels, at one or two waybill refs.
+# census/rocm_1705.py reads each tree and the CycloneDX document waybill wrote
+# for it. The SDK and the wheels are downloaded here, in CI, and nowhere else.
+#
+# The wheels come from the stable index, which publishes no hashes: the first
+# run records each SHA-256 in the summary, and later runs pass them.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "waybill ref for the baseline scan"
+        type: string
+        default: "main"
+      waybill_ref:
+        description: "waybill ref under test (empty: baseline only)"
+        type: string
+        default: ""
+      tarball:
+        type: string
+        default: therock-dist-linux-gfx1150-7.14.0a20260612.tar.gz
+      version_id:
+        type: string
+        default: nC_zQeaccuo2uqpYvvLJV2rismYLhW5t
+      expected_size:
+        type: string
+        default: "3317540625"
+      wheel_version:
+        description: "rocm-sdk-{core,libraries,devel} version on the stable index"
+        type: string
+        default: "10.1.0"
+      core_sha256:
+        type: string
+        default: ""
+      libraries_sha256:
+        type: string
+        default: ""
+      devel_sha256:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  ROCM_INDEX: https://stable.repo.amd.com/rocm/whl-next/
+
+jobs:
+  census:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [sdk, core, libraries, devel]
+    steps:
+      - name: Validate inputs
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+          WHEEL_VERSION: ${{ inputs.wheel_version }}
+        run: |
+          set -euo pipefail
+          [[ "$TARBALL" =~ ^therock-dist-linux-[A-Za-z0-9._-]+\.tar\.gz$ ]] || { echo "bad tarball name"; exit 1; }
+          [[ "$VERSION_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad version id"; exit 1; }
+          [[ "$EXPECTED_SIZE" =~ ^[0-9]+$ ]] || { echo "bad size"; exit 1; }
+          [[ "$WHEEL_VERSION" =~ ^[A-Za-z0-9.+-]+$ ]] || { echo "bad wheel version"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Choose a work directory
+        run: |
+          set -euo pipefail
+          avail_mnt=$(df --output=avail -B1G /mnt 2>/dev/null | tail -n 1 | tr -d ' ' || echo 0)
+          if [ "${avail_mnt:-0}" -ge 25 ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$(id -u):$(id -g)" /mnt/work
+            echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          else
+            echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          fi
+          mkdir -p out
+
+      - name: Fetch the SDK
+        if: matrix.target == 'sdk'
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/tree"
+          url="https://rocm.nightlies.amd.com/tarball/${TARBALL}?versionId=${VERSION_ID}"
+          curl -fsSL --retry 3 --retry-delay 10 -o "$WORK/sdk.tar.gz" "$url"
+          size=$(stat -c %s "$WORK/sdk.tar.gz")
+          [ "$size" = "$EXPECTED_SIZE" ] || { echo "size $size != expected $EXPECTED_SIZE"; exit 1; }
+          echo "| \`$TARBALL\` | \`$(sha256sum "$WORK/sdk.tar.gz" | cut -d' ' -f1)\` | $size |" > out/inputs.md
+          tar -xzf "$WORK/sdk.tar.gz" -C "$WORK/tree"
+          rm -f "$WORK/sdk.tar.gz"
+
+      - name: Fetch the wheel
+        if: matrix.target != 'sdk'
+        env:
+          TARGET: ${{ matrix.target }}
+          WHEEL_VERSION: ${{ inputs.wheel_version }}
+          CORE_SHA256: ${{ inputs.core_sha256 }}
+          LIBRARIES_SHA256: ${{ inputs.libraries_sha256 }}
+          DEVEL_SHA256: ${{ inputs.devel_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/dl" "$WORK/tree"
+          case "$TARGET" in
+            core) want="$CORE_SHA256" ;;
+            libraries) want="$LIBRARIES_SHA256" ;;
+            devel) want="$DEVEL_SHA256" ;;
+          esac
+          python3 -m pip download --no-deps --only-binary :all: --dest "$WORK/dl" \
+            --index-url "$ROCM_INDEX" --platform linux_x86_64 --python-version 3.12 "rocm-sdk-${TARGET}==${WHEEL_VERSION}"
+          w=$(ls "$WORK"/dl/*.whl)
+          sum=$(sha256sum "$w" | cut -d' ' -f1)
+          if [[ -n "$want" ]]; then [[ "$sum" == "$want" ]] || { echo "sha mismatch: $sum"; exit 1; }; fi
+          echo "| \`$(basename "$w")\` | \`$sum\` | $(stat -c %s "$w") |" > out/inputs.md
+          python3 -I -B -m zipfile -e "$w" "$WORK/tree"
+          rm -f "$w"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: kusari-oss/waybill
+          ref: ${{ inputs.base_ref }}
+          path: wb-base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.waybill_ref != ''
+        with:
+          persist-credentials: false
+          repository: kusari-oss/waybill
+          ref: ${{ inputs.waybill_ref }}
+          path: wb-new
+
+      - name: Build and scan
+        env:
+          HAS_NEW: ${{ inputs.waybill_ref != '' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          refs="base"; [[ "$HAS_NEW" == "true" ]] && refs="base new"
+          for r in $refs; do
+            (cd "wb-$r" && cargo build --release -p waybill)
+            echo "$r $(git -C "wb-$r" rev-parse HEAD)" | tee -a out/refs.txt
+          done
+          mkdir -p "$WORK/docs"
+          for r in $refs; do
+            o="$WORK/docs/$TARGET.$r"
+            s=$(date +%s.%N)
+            HOME="$RUNNER_TEMP/home" "wb-$r/target/release/waybill" --offline sbom scan \
+              --path "$WORK/tree" --no-deep-hash \
+              --format cyclonedx-json,spdx-2.3-json,spdx-3-json \
+              --output "cyclonedx-json=$o.cdx.json" --output "spdx-2.3-json=$o.spdx23.json" \
+              --output "spdx-3-json=$o.spdx3.json" 2> "out/$TARGET.$r.stderr.txt"
+            echo "$TARGET $r $(echo "$(date +%s.%N) - $s" | bc)" | tee -a out/times.txt
+          done
+
+      - name: Census
+        env:
+          HAS_NEW: ${{ inputs.waybill_ref != '' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          refs="base"; [[ "$HAS_NEW" == "true" ]] && refs="base new"
+          { echo "## Inputs ($TARGET, $(date -u +%F))"; echo; echo '| input | sha256 | bytes |'; echo '|---|---|---|'
+            cat out/inputs.md; echo; echo '```'; cat out/refs.txt out/times.txt; echo '```'; echo; } >> "$GITHUB_STEP_SUMMARY"
+          readelf --version | head -n 1
+          for r in $refs; do
+            echo "### $TARGET at $r" >> "$GITHUB_STEP_SUMMARY"
+            python3 -I -B fixture/census/rocm_1705.py "$WORK/tree" "$WORK/docs/$TARGET.$r.cdx.json" \
+              "out/$TARGET.$r.census.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          sha256sum fixture/census/rocm_1705.py out/*.census.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1705-${{ matrix.target }}
+          path: out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1705-${{ matrix.target }}-documents
+          path: ${{ env.WORK }}/docs/
+          retention-days: 7
