@@ -12,6 +12,11 @@ name: census-1963
 on:
   workflow_dispatch:
     inputs:
+      jobs:
+        description: "which jobs to run: all, linux, macos or windows"
+        type: choice
+        options: [all, linux, macos, windows]
+        default: all
       waybill_ref:
         description: "waybill ref whose scans check the probe (empty: probe only)"
         type: string
@@ -43,6 +48,7 @@ env:
 
 jobs:
   linux:
+    if: inputs.jobs == 'all' || inputs.jobs == 'linux'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -218,6 +224,7 @@ jobs:
           path: out/
 
   macos:
+    if: inputs.jobs == 'all' || inputs.jobs == 'macos'
     runs-on: macos-latest
     timeout-minutes: 180
     steps:
@@ -266,6 +273,7 @@ jobs:
           path: out/
 
   windows:
+    if: inputs.jobs == 'all' || inputs.jobs == 'windows'
     runs-on: windows-latest
     timeout-minutes: 180
     defaults:
@@ -289,6 +297,8 @@ jobs:
           echo "ROOTS=$roots" >> "$GITHUB_ENV"
           git --version | tee -a out/inputs.txt
           echo "roots: $roots" | tee -a out/inputs.txt
+          ls -la "/c/Program Files/Git/mingw64/bin" | grep -iE '\.dll$' | tee -a out/inputs.txt
+          command -v llvm-readobj | tee -a out/inputs.txt || echo "llvm-readobj not on PATH" | tee -a out/inputs.txt
 
       - name: Census
         run: |
@@ -299,6 +309,8 @@ jobs:
           for r in "${rs[@]}"; do args+=(--root "$(cygpath -w "${r#*=}" | sed "s|^|${r%%=*}=|")"); done
           python -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
             --expect pe "${args[@]}" --expect-candidates mingw64-bin --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
+          f="/c/Program Files/Git/mingw64/bin/zlib1.dll"
+          [ -f "$f" ] && llvm-readobj --coff-exports "$f" | head -20 | tee -a out/inputs.txt || true
           sha256sum fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Scan every root with waybill

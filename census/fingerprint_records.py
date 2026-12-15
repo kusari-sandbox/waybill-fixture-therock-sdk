@@ -334,7 +334,8 @@ def main():
                     continue
                 rel = os.path.relpath(p, root).replace(os.sep, "/")
                 jobs.append((label, root, rel, fmt, tools, records, terms, owners, label in a.keep_all))
-        roots[label] = {"found": found, "read": {}, "errors": 0, "candidates": 0, "owners": len(owners.get(label, {}))}
+        roots[label] = {"found": found, "read": {}, "errors": 0, "error_paths": [], "candidates": 0,
+                        "owners": len(owners.get(label, {}))}
 
     files = []
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
@@ -342,6 +343,8 @@ def main():
             info = roots[rec["root"]]
             if rec.get("error"):
                 info["errors"] += 1
+                if len(info["error_paths"]) < 20:
+                    info["error_paths"].append(rec["path"])
                 continue
             info["read"][rec["format"]] = info["read"].get(rec["format"], 0) + 1
             if rec.get("candidate"):
@@ -349,15 +352,6 @@ def main():
             if "records" in rec:
                 files.append(rec)
     files.sort(key=lambda r: (r["root"], r["path"]))
-
-    for fmt in a.expect:
-        if sum(i["read"].get(fmt, 0) for i in roots.values()) == 0:
-            print(f"FAIL: expected format {fmt} but read no file of it", file=sys.stderr)
-            return 1
-    for label in a.expect_candidates:
-        if roots.get(label, {}).get("candidates", 0) == 0:
-            print(f"FAIL: root {label} has no candidate file", file=sys.stderr)
-            return 1
 
     out = {
         "schema": "census-1963/v1",
@@ -375,7 +369,18 @@ def main():
         json.dump(out, f, indent=1, sort_keys=True)
         f.write("\n")
     print(json.dumps(roots, sort_keys=True))
-    return 0
+    # The guards run after the output is written, so a failed run still
+    # leaves the evidence behind.
+    status = 0
+    for fmt in a.expect:
+        if sum(i["read"].get(fmt, 0) for i in roots.values()) == 0:
+            print(f"FAIL: expected format {fmt} but read no file of it", file=sys.stderr)
+            status = 1
+    for label in a.expect_candidates:
+        if roots.get(label, {}).get("candidates", 0) == 0:
+            print(f"FAIL: root {label} has no candidate file", file=sys.stderr)
+            status = 1
+    return status
 
 
 if __name__ == "__main__":
