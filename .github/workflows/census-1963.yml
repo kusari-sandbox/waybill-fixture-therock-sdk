@@ -1,0 +1,327 @@
+name: census-1963
+
+# What tells libraries apart inside binaries (waybill spec 1963, #1832): the
+# 29 current fingerprint records against forks (OpenSSL 1.1 and 3.x, LibreSSL,
+# BoringSSL), renamed private copies and vendored builds (the TheRock SDK),
+# several zlib and OpenSSL releases, statically linked and stripped controls,
+# and the three binary formats. Read with readelf, Apple nm/otool and
+# llvm-readobj through census/fingerprint_records.py. Every root is also
+# scanned by waybill at one ref, so the probe can be checked against what
+# waybill itself matches (spec 1963 research R11).
+
+on:
+  workflow_dispatch:
+    inputs:
+      waybill_ref:
+        description: "waybill ref whose scans check the probe (empty: probe only)"
+        type: string
+        default: "5dee7bbc7f1a3081f94c3f9e7bda5c68a88f9110"
+      tarball:
+        type: string
+        default: therock-dist-linux-gfx1150-7.14.0a20260612.tar.gz
+      version_id:
+        type: string
+        default: nC_zQeaccuo2uqpYvvLJV2rismYLhW5t
+      expected_size:
+        type: string
+        default: "3317540625"
+
+permissions:
+  contents: read
+
+env:
+  POSTGRES_IMAGE: docker.io/library/postgres@sha256:4c9405bdf36a7a96c5637acec4b39545681f0d2154a7b1e622890607aad6bf56
+  # Alpine releases: OpenSSL 1.1.1n, 1.1.1w, 3.1.8, 3.3.7, 3.5.x; LibreSSL
+  # 3.1, 3.5, 3.7, 3.8, 4.1; zlib 1.2.12, 1.2.13, 1.3.2 (spec 1963 inputs.md).
+  ALPINE_IMAGES: >-
+    alpine-3.12=docker.io/library/alpine@sha256:c75ac27b49326926b803b9ed43bf088bc220d22556de1bc5f72d742c91398f69
+    alpine-3.16=docker.io/library/alpine@sha256:452e7292acee0ee16c332324d7de05fa2c99f9994ecc9f0779c602916a672ae4
+    alpine-3.18=docker.io/library/alpine@sha256:de0eb0b3f2a47ba1eb89389859a9bd88b28e82f5826b6969ad604979713c2d4f
+    alpine-3.20=docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+    alpine-3.22=docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+  BULLSEYE_IMAGE: docker.io/library/debian@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Validate inputs
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+        run: |
+          set -euo pipefail
+          [[ "$TARBALL" =~ ^therock-dist-linux-[A-Za-z0-9._-]+\.tar\.gz$ ]] || { echo "bad tarball name"; exit 1; }
+          [[ "$VERSION_ID" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad version id"; exit 1; }
+          [[ "$EXPECTED_SIZE" =~ ^[0-9]+$ ]] || { echo "bad size"; exit 1; }
+          [[ "$WAYBILL_REF" =~ ^[A-Za-z0-9._/-]*$ ]] || { echo "bad ref"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Choose a work directory
+        run: |
+          set -euo pipefail
+          avail_mnt=$(df --output=avail -B1G /mnt 2>/dev/null | tail -n 1 | tr -d ' ' || echo 0)
+          if [ "${avail_mnt:-0}" -ge 25 ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$(id -u):$(id -g)" /mnt/work
+            echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          else
+            echo "WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download and extract the SDK
+        env:
+          TARBALL: ${{ inputs.tarball }}
+          VERSION_ID: ${{ inputs.version_id }}
+          EXPECTED_SIZE: ${{ inputs.expected_size }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/sdk" out
+          url="https://rocm.nightlies.amd.com/tarball/${TARBALL}?versionId=${VERSION_ID}"
+          curl -fsSL --retry 3 --retry-delay 10 -o "$WORK/sdk.tar.gz" "$url"
+          size=$(stat -c %s "$WORK/sdk.tar.gz")
+          [ "$size" = "$EXPECTED_SIZE" ] || { echo "size $size != expected $EXPECTED_SIZE"; exit 1; }
+          sha256sum "$WORK/sdk.tar.gz" | tee -a out/inputs.txt
+          tar -xzf "$WORK/sdk.tar.gz" -C "$WORK/sdk"
+          rm -f "$WORK/sdk.tar.gz"
+
+      - name: Export postgres:16 and Debian bullseye, with owners
+        run: |
+          set -euo pipefail
+          H=fixture/census/fingerprint_records
+          mkdir -p "$WORK/postgres16" "$WORK/bullseye"
+          for pair in "postgres16=$POSTGRES_IMAGE" "bullseye=$BULLSEYE_IMAGE"; do
+            label=${pair%%=*}; img=${pair#*=}
+            docker pull -q --platform linux/amd64 "$img"
+            cid=$(docker create --platform linux/amd64 "$img")
+            docker export "$cid" | tar -x -C "$WORK/$label" --exclude='dev/*'
+            docker rm "$cid" >/dev/null
+            sh "$H/owners-dpkg.sh" "$WORK/$label" > "out/owners-$label.tsv"
+            echo "$label $img owners=$(wc -l < "out/owners-$label.tsv")" | tee -a out/inputs.txt
+          done
+
+      - name: Export the Alpine releases with LibreSSL installed, with owners
+        run: |
+          set -euo pipefail
+          H=fixture/census/fingerprint_records
+          for pair in $ALPINE_IMAGES; do
+            label=${pair%%=*}; img=${pair#*=}
+            mkdir -p "$WORK/$label"
+            cid=$(docker run -d --platform linux/amd64 "$img" sleep 3600)
+            docker cp "$H/owners-apk.sh" "$cid:/owners-apk.sh"
+            docker exec "$cid" sh -c 'set -e; apk update -q >/dev/null; pk=$(apk search "libressl*-lib*" | sed -E "s/-[0-9][^-]*-r[0-9]+$//" | grep -v -- "-dev$" | sort -u); apk add -q --no-cache libressl $pk'
+            docker exec "$cid" sh /owners-apk.sh > "out/owners-$label.tsv"
+            docker exec "$cid" rm /owners-apk.sh
+            docker export "$cid" | tar -x -C "$WORK/$label" --exclude='dev/*' --exclude='proc/*' --exclude='sys/*'
+            docker rm -f "$cid" >/dev/null
+            echo "$label $img $(grep -E $'\t(libssl3|libssl1.1|zlib|libressl[0-9.]*-libcrypto)\t' "out/owners-$label.tsv" | cut -f2,3 | sort -u | tr '\n' ' ')" | tee -a out/inputs.txt
+          done
+
+      - name: Extract Ubuntu's BoringSSL package, with owners
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/boringssl" "$WORK/debs"
+          (cd "$WORK/debs" && apt-get download android-libboringssl)
+          deb=$(ls "$WORK/debs"/android-libboringssl_*.deb)
+          sha256sum "$deb" | tee -a out/inputs.txt
+          dpkg-deb -x "$deb" "$WORK/boringssl"
+          v=$(dpkg-deb -f "$deb" Version)
+          dpkg-deb -c "$deb" | awk '{print $6}' | sed -n "s|^\./\(.\+[^/]\)\$|\1\tandroid-libboringssl\t$v|p" > out/owners-boringssl.tsv
+
+      - name: Build the static and stripped controls
+        run: |
+          set -euo pipefail
+          H=fixture/census/fingerprint_records
+          mkdir -p "$WORK/static"
+          img=$(printf '%s\n' $ALPINE_IMAGES | sed -n 's/^alpine-3.22=//p')
+          cid=$(docker run -d --platform linux/amd64 "$img" sleep 3600)
+          docker cp "$H/static-zlib.c" "$cid:/static-zlib.c"
+          docker cp "$H/static-tls.c" "$cid:/static-tls.c"
+          docker exec "$cid" sh -c 'set -e; apk add -q --no-cache build-base zlib-dev zlib-static openssl-dev openssl-libs-static binutils >/dev/null
+            mkdir -p /out/shared
+            gcc -O2 -static -o /out/waybill-fixture-static-zlib /static-zlib.c -lz
+            gcc -O2 -static -o /out/waybill-fixture-static-tls /static-tls.c -lssl -lcrypto
+            cp /usr/lib/libcrypto.so.3 /usr/lib/libz.so.1.* /out/shared/
+            for f in /out/waybill-fixture-static-* /out/shared/*; do cp "$f" "$f-stripped"; strip --strip-all "$f-stripped"; done
+            /out/waybill-fixture-static-zlib >&2; /out/waybill-fixture-static-tls >&2
+            zv=$(apk info -v zlib-static | sed -E "s/^zlib-static-//"); sv=$(apk info -v openssl-libs-static | sed -E "s/^openssl-libs-static-//")
+            cv=$(apk info -v libcrypto3 | sed -E "s/^libcrypto3-//"); lv=$(apk info -v zlib | sed -E "s/^zlib-//")
+            cd /out && for f in waybill-fixture-static-zlib*; do printf "%s\tzlib\t%s\n" "$f" "$zv"; done
+            for f in waybill-fixture-static-tls*; do printf "%s\topenssl\t%s\n" "$f" "$sv"; done
+            for f in shared/libcrypto*; do printf "%s\tlibcrypto3\t%s\n" "$f" "$cv"; done
+            for f in shared/libz*; do printf "%s\tzlib\t%s\n" "$f" "$lv"; done' > out/owners-static.tsv
+          docker cp "$cid:/out/." "$WORK/static/"
+          docker rm -f "$cid" >/dev/null
+          cat out/owners-static.tsv
+          (cd "$WORK/static" && find . -type f -exec sha256sum {} +) | sort -k2 | tee -a out/inputs.txt
+
+      - name: Owners for the runner's /usr
+        run: |
+          set -euo pipefail
+          sh fixture/census/fingerprint_records/owners-dpkg.sh / > out/owners-runner.tsv
+          # dpkg lists merged-/usr files under /lib or /usr/lib; give each
+          # root its own relative paths.
+          sed -n 's|^usr/lib/||p; s|^lib/||p' out/owners-runner.tsv > out/owners-usr-lib.tsv
+          sed -n 's|^usr/bin/||p; s|^bin/||p' out/owners-runner.tsv > out/owners-usr-bin.tsv
+          grep -E '^(ID|VERSION_ID)=' /etc/os-release | tee -a out/inputs.txt
+
+      - name: Census
+        run: |
+          set -euo pipefail
+          echo "## census-1963 linux ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          args=(--root "sdk=$WORK/sdk" --root "usr-lib=/usr/lib" --root "usr-bin=/usr/bin")
+          for label in postgres16 bullseye boringssl static usr-lib usr-bin; do
+            args+=(--owners "$label=out/owners-$label.tsv")
+          done
+          for label in postgres16 bullseye boringssl static; do args+=(--root "$label=$WORK/$label"); done
+          for pair in $ALPINE_IMAGES; do
+            label=${pair%%=*}
+            args+=(--root "$label=$WORK/$label" --owners "$label=out/owners-$label.tsv" --expect-candidates "$label")
+          done
+          python3 -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
+            --expect elf "${args[@]}" \
+            --expect-candidates sdk --expect-candidates bullseye --expect-candidates boringssl --expect-candidates static \
+            --keep-all static \
+            --out out/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan every root with waybill
+        if: inputs.waybill_ref != ''
+        env:
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/kusari-oss/waybill "$WORK/waybill"
+          git -C "$WORK/waybill" checkout -q "$WAYBILL_REF"
+          (cd "$WORK/waybill" && cargo build --release -p waybill)
+          echo "waybill $(git -C "$WORK/waybill" rev-parse HEAD)" | tee -a out/refs.txt
+          roots=("sdk=$WORK/sdk" "usr-lib=/usr/lib" "usr-bin=/usr/bin")
+          for label in postgres16 bullseye boringssl static; do roots+=("$label=$WORK/$label"); done
+          for pair in $ALPINE_IMAGES; do roots+=("${pair%%=*}=$WORK/${pair%%=*}"); done
+          for root in "${roots[@]}"; do
+            label=${root%%=*}; dir=${root#*=}
+            HOME="$RUNNER_TEMP/home" "$WORK/waybill/target/release/waybill" --offline sbom scan --path "$dir" \
+              --no-deep-hash --format cyclonedx-json --output "cyclonedx-json=out/waybill-$label.cdx.json" \
+              > /dev/null 2> "out/waybill-$label.log" || echo "$label: exit $?" | tee -a out/refs.txt
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1963-linux
+          path: out/
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Install LibreSSL
+        run: |
+          set -euo pipefail
+          brew install libressl
+          mkdir -p out
+          brew info --json=v2 libressl openssl@3 | python3 -I -B -c "import json,sys; [print(f['name'], f['installed'][0]['version'] if f['installed'] else None) for f in json.load(sys.stdin)['formulae']]" | tee -a out/inputs.txt
+          sw_vers | tee -a out/inputs.txt
+
+      - name: Census
+        run: |
+          set -euo pipefail
+          prefix=$(brew --prefix)
+          echo "CELLAR=$prefix/Cellar" >> "$GITHUB_ENV"
+          echo "## census-1963 macos ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          python3 -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
+            --expect macho --root "brew-cellar=$prefix/Cellar" --expect-candidates brew-cellar \
+            --out out/macos.json | tee -a "$GITHUB_STEP_SUMMARY"
+          shasum -a 256 fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/macos.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan the Cellar with waybill
+        if: inputs.waybill_ref != ''
+        env:
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/kusari-oss/waybill "$RUNNER_TEMP/waybill"
+          git -C "$RUNNER_TEMP/waybill" checkout -q "$WAYBILL_REF"
+          (cd "$RUNNER_TEMP/waybill" && cargo build --release -p waybill)
+          echo "waybill $(git -C "$RUNNER_TEMP/waybill" rev-parse HEAD)" | tee -a out/refs.txt
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/waybill/target/release/waybill" --offline sbom scan --path "$CELLAR" \
+            --no-deep-hash --format cyclonedx-json --output "cyclonedx-json=out/waybill-brew-cellar.cdx.json" \
+            > /dev/null 2> out/waybill-brew-cellar.log
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1963-macos
+          path: out/
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: fixture
+
+      - name: Collect the roots
+        run: |
+          set -euo pipefail
+          mkdir -p out "$RUNNER_TEMP/system32-dlls"
+          find /c/Windows/System32 -maxdepth 1 -type f -iname '*.dll' -exec cp {} "$RUNNER_TEMP/system32-dlls/" \; 2>/dev/null || true
+          roots="system32-dlls=$RUNNER_TEMP/system32-dlls"
+          for d in "/c/Program Files/Git/mingw64/bin" "/c/Program Files/Git/usr/bin"; do
+            [ -d "$d" ] && roots="$roots|$(basename "$(dirname "$d")")-$(basename "$d")=$d"
+          done
+          echo "ROOTS=$roots" >> "$GITHUB_ENV"
+          git --version | tee -a out/inputs.txt
+          echo "roots: $roots" | tee -a out/inputs.txt
+
+      - name: Census
+        run: |
+          set -euo pipefail
+          echo "## census-1963 windows ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          args=()
+          IFS='|' read -ra rs <<< "$ROOTS"
+          for r in "${rs[@]}"; do args+=(--root "$(cygpath -w "${r#*=}" | sed "s|^|${r%%=*}=|")"); done
+          python -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
+            --expect pe "${args[@]}" --expect-candidates mingw64-bin --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
+          sha256sum fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Scan every root with waybill
+        if: inputs.waybill_ref != ''
+        env:
+          WAYBILL_REF: ${{ inputs.waybill_ref }}
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/kusari-oss/waybill "$RUNNER_TEMP/waybill"
+          git -C "$RUNNER_TEMP/waybill" checkout -q "$WAYBILL_REF"
+          (cd "$RUNNER_TEMP/waybill" && cargo build --release -p waybill)
+          echo "waybill $(git -C "$RUNNER_TEMP/waybill" rev-parse HEAD)" | tee -a out/refs.txt
+          IFS='|' read -ra rs <<< "$ROOTS"
+          for r in "${rs[@]}"; do
+            label=${r%%=*}; dir=$(cygpath -w "${r#*=}")
+            HOME="$RUNNER_TEMP/home" USERPROFILE="$RUNNER_TEMP/home" \
+              "$RUNNER_TEMP/waybill/target/release/waybill.exe" --offline sbom scan --path "$dir" \
+              --no-deep-hash --format cyclonedx-json --output "cyclonedx-json=out/waybill-$label.cdx.json" \
+              > /dev/null 2> "out/waybill-$label.log"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: census-1963-windows
+          path: out/
