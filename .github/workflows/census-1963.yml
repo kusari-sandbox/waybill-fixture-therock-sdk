@@ -291,14 +291,21 @@ jobs:
           mkdir -p out "$RUNNER_TEMP/system32-dlls"
           find /c/Windows/System32 -maxdepth 1 -type f -iname '*.dll' -exec cp {} "$RUNNER_TEMP/system32-dlls/" \; 2>/dev/null || true
           roots="system32-dlls=$RUNNER_TEMP/system32-dlls"
-          for d in "/c/Program Files/Git/mingw64/bin" "/c/Program Files/Git/usr/bin"; do
-            [ -d "$d" ] && roots="$roots|$(basename "$(dirname "$d")")-$(basename "$d")=$d"
+          # Whole installations, not an assumed layout: Git for Windows
+          # 2.56 ships no DLLs in mingw64/bin.
+          for pair in "git=/c/Program Files/Git" "strawberry=/c/Strawberry" "openssl=/c/Program Files/OpenSSL"; do
+            d=${pair#*=}
+            [ -d "$d" ] && roots="$roots|$pair"
           done
           echo "ROOTS=$roots" >> "$GITHUB_ENV"
-          git --version | tee -a out/inputs.txt
-          echo "roots: $roots" | tee -a out/inputs.txt
-          ls -la "/c/Program Files/Git/mingw64/bin" | grep -iE '\.dll$' | tee -a out/inputs.txt
-          command -v llvm-readobj | tee -a out/inputs.txt || echo "llvm-readobj not on PATH" | tee -a out/inputs.txt
+          { git --version; echo "roots: $roots"; } | tee -a out/inputs.txt
+          for pair in "git=/c/Program Files/Git" "strawberry=/c/Strawberry" "openssl=/c/Program Files/OpenSSL"; do
+            d=${pair#*=}
+            [ -d "$d" ] || continue
+            echo "== ${pair%%=*}: $(find "$d" -type f -iname '*.dll' 2>/dev/null | wc -l) DLLs" | tee -a out/inputs.txt
+            find "$d" -type f \( -iname '*crypto*.dll' -o -iname '*ssl*.dll' -o -iname 'zlib*.dll' -o -iname '*libz*.dll' -o -iname '*curl*.dll' -o -iname '*sqlite*.dll' -o -iname '*pcre*.dll' -o -iname '*expat*.dll' -o -iname '*lzma*.dll' -o -iname '*zstd*.dll' \) 2>/dev/null | tee -a out/inputs.txt || true
+          done
+          { command -v llvm-readobj || echo "llvm-readobj not on PATH"; } | tee -a out/inputs.txt
 
       - name: Census
         run: |
@@ -308,9 +315,7 @@ jobs:
           IFS='|' read -ra rs <<< "$ROOTS"
           for r in "${rs[@]}"; do args+=(--root "$(cygpath -w "${r#*=}" | sed "s|^|${r%%=*}=|")"); done
           python -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
-            --expect pe "${args[@]}" --expect-candidates mingw64-bin --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
-          f="/c/Program Files/Git/mingw64/bin/zlib1.dll"
-          [ -f "$f" ] && llvm-readobj --coff-exports "$f" | head -20 | tee -a out/inputs.txt || true
+            --expect pe "${args[@]}" --expect-candidates git --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
           sha256sum fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Scan every root with waybill
