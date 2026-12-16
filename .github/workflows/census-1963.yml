@@ -150,7 +150,7 @@ jobs:
             mkdir -p "$WORK/$label"
             cid=$(docker run -d --platform linux/amd64 "$img" sleep 3600)
             docker cp "$H/owners-apk.sh" "$cid:/owners-apk.sh"
-            docker exec "$cid" sh -c 'set -e; apk update -q >/dev/null; pk=$(apk search "libressl*-lib*" | sed -E "s/-[0-9][^-]*-r[0-9]+$//" | grep -v -- "-dev$" | sort -u); apk add -q --no-cache libressl openssl $pk'
+            docker exec "$cid" sh -c 'set -e; apk update -q >/dev/null; pk=$(apk search "libressl*-lib*" | sed -E "s/-[0-9][^-]*-r[0-9]+$//" | grep -v -- "-dev$" | sort -u); apk add -q --no-cache libressl $pk'
             docker exec "$cid" sh /owners-apk.sh > "out/owners-$label.tsv"
             docker exec "$cid" rm /owners-apk.sh
             docker export "$cid" | tar -x -C "$WORK/$label" --exclude='dev/*' --exclude='proc/*' --exclude='sys/*'

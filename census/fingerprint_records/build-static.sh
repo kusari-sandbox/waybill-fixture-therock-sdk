@@ -3,8 +3,9 @@
 # Usage: build-static.sh openssl|libressl|boringssl [<boringssl tag> <commit>]
 # Reads /src/static-*.c, writes /out, and prints the owners listing
 # (path<TAB>package<TAB>version) on stdout; everything else goes to stderr.
-# A fork's version is apk's for its static package, or the pinned upstream
-# tag for BoringSSL, which no Alpine package ships.
+# The package column names the library, as the first census did; the version
+# is apk's for the static package linked, or the pinned upstream tag for
+# BoringSSL, which no Alpine package ships.
 set -eu
 fork=$1
 exec 3>&1 1>&2
@@ -26,9 +27,9 @@ openssl)
   cp /usr/lib/libcrypto.so.3 /usr/lib/libz.so.1.* shared/
   stripped waybill-fixture-static-zlib waybill-fixture-static-tls waybill-fixture-static-sha256 shared/*
   ./waybill-fixture-static-zlib; ./waybill-fixture-static-tls; check ./waybill-fixture-static-sha256
-  own waybill-fixture-static-zlib zlib-static "$(ver zlib-static)"
-  own waybill-fixture-static-tls openssl-libs-static "$(ver openssl-libs-static)"
-  own waybill-fixture-static-sha256 openssl-libs-static "$(ver openssl-libs-static)"
+  own waybill-fixture-static-zlib zlib "$(ver zlib-static)"
+  own waybill-fixture-static-tls openssl "$(ver openssl-libs-static)"
+  own waybill-fixture-static-sha256 openssl "$(ver openssl-libs-static)"
   own shared/libcrypto libcrypto3 "$(ver libcrypto3)"
   own shared/libz zlib "$(ver zlib)"
   ;;
@@ -38,7 +39,7 @@ libressl)
   gcc -O2 -static -o waybill-fixture-static-sha256 /src/static-sha256.c -lcrypto
   stripped waybill-fixture-static-tls waybill-fixture-static-sha256
   ./waybill-fixture-static-tls; check ./waybill-fixture-static-sha256
-  own waybill-fixture-static- libressl-dev "$(ver libressl-dev)"
+  own waybill-fixture-static- libressl "$(ver libressl-dev)"
   ;;
 boringssl)
   tag=$2; commit=$3
