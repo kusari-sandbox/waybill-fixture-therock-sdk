@@ -51,6 +51,11 @@ env:
     alpine-3.20=docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     alpine-3.22=docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
   BULLSEYE_IMAGE: docker.io/library/debian@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9
+  # Releases that still package OpenSSL 1.0.2 and 1.1.0: Ubuntu 16.04 has
+  # 1.0.2g; Debian stretch has 1.0.2u and 1.1.0l, from archive.debian.org.
+  OLD_OPENSSL_IMAGES: >-
+    xenial=docker.io/library/ubuntu@sha256:1f1a2d56de1d604801a9671f301190704c25d604a416f59e03c04f5c6ffee0d6
+    stretch=docker.io/library/debian@sha256:c5c5200ff1e9c73ffbf188b4a67eb1c91531b644856b4aefe86a58d2f0cb05be
   # Releases whose archive carries android-libboringssl (#5).
   BORINGSSL_IMAGES: >-
     debian-11=docker.io/library/debian@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9
@@ -158,6 +163,28 @@ jobs:
             echo "$label $img $(grep -E $'\t(libssl3|libssl1.1|zlib|libressl[0-9.]*-libcrypto)\t' "out/owners-$label.tsv" | cut -f2,3 | sort -u | tr '\n' ' ')" | tee -a out/inputs.txt
           done
 
+      - name: Export Ubuntu 16.04 and Debian stretch with OpenSSL 1.0.2 and 1.1.0 installed, with owners
+        run: |
+          set -euo pipefail
+          H=fixture/census/fingerprint_records
+          for pair in $OLD_OPENSSL_IMAGES; do
+            label=${pair%%=*}; img=${pair#*=}
+            mkdir -p "$WORK/$label"
+            cid=$(docker run -d --platform linux/amd64 "$img" sleep 3600)
+            docker exec "$cid" sh -c 'set -e
+              if grep -q stretch /etc/os-release; then
+                printf "deb http://archive.debian.org/debian stretch main\ndeb http://archive.debian.org/debian-security stretch/updates main\n" > /etc/apt/sources.list
+              fi
+              apt-get update -qq >/dev/null
+              pk=$(apt-cache policy libssl1.0.0 libssl1.0.2 libssl1.1 | awk "/^[a-z]/{p=\$1} /Candidate: [0-9]/{sub(\":\",\"\",p); print p}")
+              [ -n "$pk" ]
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends openssl $pk >/dev/null'
+            docker export "$cid" | tar -x -C "$WORK/$label" --exclude='dev/*' --exclude='proc/*' --exclude='sys/*'
+            docker rm -f "$cid" >/dev/null
+            sh "$H/owners-dpkg.sh" "$WORK/$label" > "out/owners-$label.tsv"
+            echo "$label $img $(grep -E $'\t(libssl[0-9.]+|openssl)\t' "out/owners-$label.tsv" | cut -f2,3 | sort -u | tr '\n' ' ')" | tee -a out/inputs.txt
+          done
+
       - name: Extract Ubuntu's BoringSSL package, with owners
         run: |
           set -euo pipefail
@@ -241,6 +268,10 @@ jobs:
           done
           for pair in $BORINGSSL_IMAGES; do
             label=boringssl-${pair%%=*}
+            args+=(--root "$label=$WORK/$label" --owners "$label=out/owners-$label.tsv" --expect-candidates "$label")
+          done
+          for pair in $OLD_OPENSSL_IMAGES; do
+            label=${pair%%=*}
             args+=(--root "$label=$WORK/$label" --owners "$label=out/owners-$label.tsv" --expect-candidates "$label")
           done
           more=(static-libressl)
