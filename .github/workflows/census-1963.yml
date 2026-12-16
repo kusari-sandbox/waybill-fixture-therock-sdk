@@ -8,6 +8,12 @@ name: census-1963
 # llvm-readobj through census/fingerprint_records.py. Every root is also
 # scanned by waybill at one ref, so the probe can be checked against what
 # waybill itself matches (spec 1963 research R11).
+#
+# Extended for kusari-sandbox/waybill-fingerprints#5 (own symbol sets): full
+# symbol lists for every file a fork package owns, BoringSSL from every
+# Debian and Ubuntu release that packages it, from upstream tags, from
+# grpcio wheels and from Electron, and static programs that use each fork
+# lightly. The roots spec 1963 read are still read the same way.
 
 on:
   workflow_dispatch:
@@ -45,6 +51,29 @@ env:
     alpine-3.20=docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
     alpine-3.22=docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
   BULLSEYE_IMAGE: docker.io/library/debian@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9
+  # Releases whose archive carries android-libboringssl (#5).
+  BORINGSSL_IMAGES: >-
+    debian-11=docker.io/library/debian@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9
+    debian-12=docker.io/library/debian@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+    debian-13=docker.io/library/debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+    debian-sid=docker.io/library/debian@sha256:06889db0e48042b40d026b4505858812e4cb29f5cf7822189bb5be6522b4bee0
+    ubuntu-22.04=docker.io/library/ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+    ubuntu-24.04=docker.io/library/ubuntu@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289
+    ubuntu-25.10=docker.io/library/ubuntu@sha256:7cc5e35f6567ee8c66d2abb4aab0fd866669e6207c237c3a8f0947a5c7f17092
+    ubuntu-26.04=docker.io/library/ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+  # Upstream BoringSSL tags, built from source: tag=commit.
+  BORINGSSL_TAGS: >-
+    0.20240913.0=58f3bc83230d2958bb9710bc910972c4f5d382dc
+    0.20261208.0=c7106ddc0d6b65b3bfbc82513f521ab7f53dbe94
+  GRPCIO_VERSIONS: 1.51.3 1.62.3 1.80.1
+  # Electron's own SHASUMS256.txt for v45.7.0.
+  ELECTRON_VERSION: 45.7.0
+  ELECTRON_SHA256_LINUX: 12d485d751fd7b301898d7186704f8826e639d9d246be12edc7f3bb0090e768d
+  ELECTRON_SHA256_DARWIN: 6ccded869a1211225ae94258a0988429fe02aedbdafd979e09fb91c9445a01b3
+  ELECTRON_SHA256_WIN32: 911cf1d9f6f0af55971f53a3e316b5c22706eaba6c54095f976446932c3cfd82
+  # Packages and kegs that belong to a fork: every file they own keeps its
+  # full symbol list.
+  FORK_OWNERS: ^(libssl|libcrypto|libtls|openssl|libressl|android-libboringssl|boringssl)
 
 jobs:
   linux:
@@ -140,32 +169,52 @@ jobs:
           v=$(dpkg-deb -f "$deb" Version)
           dpkg-deb -c "$deb" | awk '{print $6}' | sed -n "s|^\./\(.\+[^/]\)\$|\1\tandroid-libboringssl\t$v|p" > out/owners-boringssl.tsv
 
+      - name: Extract android-libboringssl from each Debian and Ubuntu release, with owners
+        run: |
+          set -euo pipefail
+          for pair in $BORINGSSL_IMAGES; do
+            label=${pair%%=*}; img=${pair#*=}
+            mkdir -p "$WORK/debs-$label" "$WORK/boringssl-$label"
+            docker run --rm --platform linux/amd64 -v "$WORK/debs-$label:/debs" "$img" sh -c \
+              'set -e; apt-get update -qq >/dev/null; cd /debs && apt-get download android-libboringssl >/dev/null; chmod a+r /debs/*.deb'
+            deb=$(ls "$WORK/debs-$label"/android-libboringssl_*.deb)
+            v=$(dpkg-deb -f "$deb" Version)
+            echo "boringssl-$label $img $v $(sha256sum "$deb" | cut -d' ' -f1)" | tee -a out/inputs.txt
+            dpkg-deb -x "$deb" "$WORK/boringssl-$label"
+            dpkg-deb -c "$deb" | awk '{print $6}' | sed -n "s|^\./\(.\+[^/]\)\$|\1\tandroid-libboringssl\t$v|p" > "out/owners-boringssl-$label.tsv"
+            [ -s "out/owners-boringssl-$label.tsv" ] || { echo "no files listed for $label"; exit 1; }
+          done
+
       - name: Build the static and stripped controls
         run: |
           set -euo pipefail
           H=fixture/census/fingerprint_records
-          mkdir -p "$WORK/static"
           img=$(printf '%s\n' $ALPINE_IMAGES | sed -n 's/^alpine-3.22=//p')
-          cid=$(docker run -d --platform linux/amd64 "$img" sleep 3600)
-          docker cp "$H/static-zlib.c" "$cid:/static-zlib.c"
-          docker cp "$H/static-tls.c" "$cid:/static-tls.c"
-          docker exec "$cid" sh -c 'set -e; apk add -q --no-cache build-base zlib-dev zlib-static openssl-dev openssl-libs-static binutils >/dev/null
-            mkdir -p /out/shared
-            gcc -O2 -static -o /out/waybill-fixture-static-zlib /static-zlib.c -lz
-            gcc -O2 -static -o /out/waybill-fixture-static-tls /static-tls.c -lssl -lcrypto
-            cp /usr/lib/libcrypto.so.3 /usr/lib/libz.so.1.* /out/shared/
-            for f in /out/waybill-fixture-static-* /out/shared/*; do cp "$f" "$f-stripped"; strip --strip-all "$f-stripped"; done
-            /out/waybill-fixture-static-zlib >&2; /out/waybill-fixture-static-tls >&2
-            zv=$(apk info -v zlib-static | sed -E "s/^zlib-static-//"); sv=$(apk info -v openssl-libs-static | sed -E "s/^openssl-libs-static-//")
-            cv=$(apk info -v libcrypto3 | sed -E "s/^libcrypto3-//"); lv=$(apk info -v zlib | sed -E "s/^zlib-//")
-            cd /out && for f in waybill-fixture-static-zlib*; do printf "%s\tzlib\t%s\n" "$f" "$zv"; done
-            for f in waybill-fixture-static-tls*; do printf "%s\topenssl\t%s\n" "$f" "$sv"; done
-            for f in shared/libcrypto*; do printf "%s\tlibcrypto3\t%s\n" "$f" "$cv"; done
-            for f in shared/libz*; do printf "%s\tzlib\t%s\n" "$f" "$lv"; done' > out/owners-static.tsv
-          docker cp "$cid:/out/." "$WORK/static/"
-          docker rm -f "$cid" >/dev/null
-          cat out/owners-static.tsv
-          (cd "$WORK/static" && find . -type f -exec sha256sum {} +) | sort -k2 | tee -a out/inputs.txt
+          build() {
+            label=$1; shift
+            mkdir -p "$WORK/$label"
+            cid=$(docker run -d --platform linux/amd64 "$img" sleep 7200)
+            docker cp "$H" "$cid:/src"
+            docker exec "$cid" sh /src/build-static.sh "$@" > "out/owners-$label.tsv"
+            docker cp "$cid:/out/." "$WORK/$label/"
+            docker rm -f "$cid" >/dev/null
+            cat "out/owners-$label.tsv"
+            (cd "$WORK/$label" && find . -type f -exec sha256sum {} +) | sort -k2 | sed "s|^|$label |" | tee -a out/inputs.txt
+          }
+          build static openssl
+          build static-libressl libressl
+          for pair in $BORINGSSL_TAGS; do
+            build "static-boringssl-${pair%%=*}" boringssl "${pair%%=*}" "${pair#*=}"
+          done
+
+      - name: Fetch the grpcio wheels and Electron
+        run: |
+          set -euo pipefail
+          args=(--electron "$ELECTRON_VERSION=$ELECTRON_SHA256_LINUX")
+          for v in $GRPCIO_VERSIONS; do args+=(--grpcio "$v"); done
+          python3 -I -B fixture/census/fingerprint_records/fetch_vendored.py --platform linux \
+            --dest "$WORK/vendored" --out out "${args[@]}" > "$WORK/vendored-roots.txt"
+          cat "$WORK/vendored-roots.txt"
 
       - name: Owners for the runner's /usr
         run: |
@@ -190,10 +239,23 @@ jobs:
             label=${pair%%=*}
             args+=(--root "$label=$WORK/$label" --owners "$label=out/owners-$label.tsv" --expect-candidates "$label")
           done
+          for pair in $BORINGSSL_IMAGES; do
+            label=boringssl-${pair%%=*}
+            args+=(--root "$label=$WORK/$label" --owners "$label=out/owners-$label.tsv" --expect-candidates "$label")
+          done
+          more=(static-libressl)
+          for pair in $BORINGSSL_TAGS; do more+=("static-boringssl-${pair%%=*}"); done
+          for label in "${more[@]}"; do
+            args+=(--root "$label=$WORK/$label" --owners "$label=out/owners-$label.tsv" --keep-all "$label" --expect-candidates "$label")
+          done
+          while IFS= read -r root; do
+            label=${root%%=*}
+            args+=(--root "$root" --owners "$label=out/owners-$label.tsv" --keep-all "$label" --expect-candidates "$label")
+          done < "$WORK/vendored-roots.txt"
           python3 -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
             --expect elf "${args[@]}" \
             --expect-candidates sdk --expect-candidates bullseye --expect-candidates boringssl --expect-candidates static \
-            --keep-all static \
+            --keep-all static --keep-owner "$FORK_OWNERS" \
             --out out/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
           sha256sum fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/linux.json | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -241,14 +303,29 @@ jobs:
           brew info --json=v2 libressl openssl@3 | python3 -I -B -c "import json,sys; [print(f['name'], f['installed'][0]['version'] if f['installed'] else None) for f in json.load(sys.stdin)['formulae']]" | tee -a out/inputs.txt
           sw_vers | tee -a out/inputs.txt
 
+      - name: Fetch the grpcio wheels and Electron
+        run: |
+          set -euo pipefail
+          args=(--electron "$ELECTRON_VERSION=$ELECTRON_SHA256_DARWIN")
+          for v in $GRPCIO_VERSIONS; do args+=(--grpcio "$v"); done
+          python3 -I -B fixture/census/fingerprint_records/fetch_vendored.py --platform darwin \
+            --dest "$RUNNER_TEMP/vendored" --out out "${args[@]}" > "$RUNNER_TEMP/vendored-roots.txt"
+          cat "$RUNNER_TEMP/vendored-roots.txt"
+
       - name: Census
         run: |
           set -euo pipefail
           prefix=$(brew --prefix)
           echo "CELLAR=$prefix/Cellar" >> "$GITHUB_ENV"
           echo "## census-1963 macos ($(date -u +%F))" >> "$GITHUB_STEP_SUMMARY"
+          args=()
+          while IFS= read -r root; do
+            label=${root%%=*}
+            args+=(--root "$root" --owners "$label=out/owners-$label.tsv" --keep-all "$label" --expect-candidates "$label")
+          done < "$RUNNER_TEMP/vendored-roots.txt"
           python3 -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
             --expect macho --root "brew-cellar=$prefix/Cellar" --expect-candidates brew-cellar \
+            --keep-owner "$FORK_OWNERS" "${args[@]}" \
             --out out/macos.json | tee -a "$GITHUB_STEP_SUMMARY"
           shasum -a 256 fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/macos.json | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -307,6 +384,15 @@ jobs:
           done
           { command -v llvm-readobj || echo "llvm-readobj not on PATH"; } | tee -a out/inputs.txt
 
+      - name: Fetch the grpcio wheels and Electron
+        run: |
+          set -euo pipefail
+          args=(--electron "$ELECTRON_VERSION=$ELECTRON_SHA256_WIN32")
+          for v in $GRPCIO_VERSIONS; do args+=(--grpcio "$v"); done
+          python -I -B fixture/census/fingerprint_records/fetch_vendored.py --platform win32 \
+            --dest "$(cygpath -w "$RUNNER_TEMP/vendored")" --out out "${args[@]}" > "$RUNNER_TEMP/vendored-roots.txt"
+          cat "$RUNNER_TEMP/vendored-roots.txt"
+
       - name: Census
         run: |
           set -euo pipefail
@@ -314,8 +400,17 @@ jobs:
           args=()
           IFS='|' read -ra rs <<< "$ROOTS"
           for r in "${rs[@]}"; do args+=(--root "$(cygpath -w "${r#*=}" | sed "s|^|${r%%=*}=|")"); done
+          while IFS= read -r root; do
+            root=${root%$'\r'}
+            label=${root%%=*}
+            args+=(--root "$root" --owners "$label=out/owners-$label.tsv" --keep-all "$label" --expect-candidates "$label")
+          done < "$RUNNER_TEMP/vendored-roots.txt"
+          # No package database owns these installations, so a fork's files
+          # are kept by name; their identity still comes from their banner.
           python -I -B fixture/census/fingerprint_records.py --records fixture/census/records-1963.json \
-            --expect pe "${args[@]}" --expect-candidates git --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
+            --expect pe "${args[@]}" --expect-candidates git \
+            --keep-name '(?i)^(lib|msys-)?(crypto|ssl|tls)[-0-9a-z_.]*\.dll$|^openssl\.exe$' \
+            --out out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
           sha256sum fixture/census/fingerprint_records.py fixture/census/defined_symbols.py fixture/census/records-1963.json out/windows.json | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Scan every root with waybill

@@ -4,6 +4,7 @@ Usage:
     python3 -I -B fingerprint_records.py --records records-1963.json \
         --expect elf|macho|pe [--expect ...] --root <label>=<dir> [--root ...] \
         [--owners <label>=<owners.tsv>] [--expect-candidates <label>] \
+        [--keep-all <label>] [--keep-owner <regex>] [--keep-name <regex>] \
         --out <out.json> [--jobs N]
 
 Reads every regular file under each root (symbolic links are not followed)
@@ -23,6 +24,9 @@ either table. For candidates only, it also records:
 - `defined`: the full sorted defined-symbol list (`.dynsym`, or `.symtab` when
   the file has no dynamic definitions), so symbol presence and absence can be
   compared across libraries;
+- `tab_only`: when the file has both tables, the `.symtab` global and weak
+  definitions `.dynsym` lacks, so the union the model counts (waybill spec
+  1963, design note section 2) can be rebuilt;
 - `sections`: section names;
 - `soname` (ELF SONAME, Mach-O install name), `symbol_versions` (ELF
   `.gnu.version_d` definitions other than the base), `build_id` (ELF build ID,
@@ -38,6 +42,11 @@ either table. For candidates only, it also records:
 
 `--keep-all <label>` treats every file of that root as a candidate, so a file
 with no symbols left (a stripped control) is still listed with its facts.
+`--keep-owner <regex>` does the same for every file whose owning package
+(from `--owners`, or its Homebrew keg) matches, and `--keep-name <regex>` for
+every file whose name matches, where no package database owns the files
+(waybill-fingerprints#5: full lists for every file a fork package owns).
+`kept_for` says which rule kept a file that no record did.
 
 `--owners <label>=<tsv>` gives the owning package per root-relative path
 (`path<TAB>package<TAB>version`), produced by the package manager itself; a
@@ -223,7 +232,7 @@ def owner_of(label, rel, owners):
 
 
 def probe(job):
-    label, root, rel, fmt, tools, records, terms, owners, keep_all = job
+    label, root, rel, fmt, tools, records, terms, owners, keep_all, keep_owner, keep_name = job
     path = os.path.join(root, rel)
     got = ds.symbols(fmt, path, tools)
     if got is None:
@@ -246,13 +255,25 @@ def probe(job):
         if max(d, t) * 2 >= r["required"]:
             candidate = True
     rec = {"root": label, "path": rel, "format": fmt, "dyn_defined": len(dyn), "tab_defined": len(tab)}
-    if counts or keep_all:
-        rec["records"] = counts
-    candidate = candidate or keep_all
+    owner = owner_of(label, rel, owners)
+    kept_for = None
     if not candidate:
+        if keep_all:
+            kept_for = "root"
+        elif owner and any(k.search(owner["package"]) for k in keep_owner):
+            kept_for = "owner"
+        elif any(k.search(os.path.basename(rel)) for k in keep_name):
+            kept_for = "name"
+    if counts or keep_all or kept_for:
+        rec["records"] = counts
+    if not candidate and not kept_for:
         return rec
     rec["candidate"] = True
+    if kept_for:
+        rec["kept_for"] = kept_for
     rec["defined"] = sorted(dyn if dyn else tab)
+    if dyn and tab - dyn:
+        rec["tab_only"] = sorted(tab - dyn)
     rec["defined_from"] = ".dynsym" if dyn else (".symtab" if tab else None)
     if fmt == "elf":
         rec.update(elf_facts(path, tools, sections))
@@ -262,7 +283,7 @@ def probe(job):
         rec.update(pe_facts(path, tools))
     rec["file_name"] = os.path.basename(rel)
     rec["strings"] = strings_for(path, terms)
-    rec["owner"] = owner_of(label, rel, owners)
+    rec["owner"] = owner
     try:
         rec["sha256"] = ds.sha256_file(path)
     except OSError:
@@ -291,6 +312,8 @@ def main():
     ap.add_argument("--owners", action="append")
     ap.add_argument("--expect-candidates", action="append", default=[])
     ap.add_argument("--keep-all", action="append", default=[])
+    ap.add_argument("--keep-owner", action="append", default=[], type=re.compile)
+    ap.add_argument("--keep-name", action="append", default=[], type=re.compile)
     ap.add_argument("--out", required=True)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     a = ap.parse_args()
@@ -333,7 +356,8 @@ def main():
                     found["unread_no_tool"] += 1
                     continue
                 rel = os.path.relpath(p, root).replace(os.sep, "/")
-                jobs.append((label, root, rel, fmt, tools, records, terms, owners, label in a.keep_all))
+                jobs.append((label, root, rel, fmt, tools, records, terms, owners, label in a.keep_all,
+                             a.keep_owner, a.keep_name))
         roots[label] = {"found": found, "read": {}, "errors": 0, "error_paths": [], "candidates": 0,
                         "owners": len(owners.get(label, {}))}
 
@@ -362,6 +386,8 @@ def main():
         "owners_sha256": {s.partition("=")[0]: ds.sha256_file(s.partition("=")[2]) for s in a.owners or []},
         "tools": {f: {"path": t, "version": ds.tool_version(f, t)} for f, t in tools.items()},
         "terms": [{"term": t, "nul_only": n} for t, n in terms],
+        "keep": {"all": sorted(a.keep_all), "owner": [k.pattern for k in a.keep_owner],
+                 "name": [k.pattern for k in a.keep_name]},
         "roots": roots,
         "files": files,
     }
